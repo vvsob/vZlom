@@ -17,7 +17,7 @@ def parser():
         p.add_argument("--archive", required=True, type=Path)
         p.add_argument("--run-dir", required=True, type=Path)
         if name != "judge":
-            p.add_argument("--strategy", choices=generation.STRATEGIES, default="last")
+            p.add_argument("--strategy", choices=generation.STRATEGIES, default="oracle-slots")
             p.add_argument("--ids", nargs="+", help="например 1-1 4-3; по умолчанию все")
             p.add_argument("--max-tokens", type=positive, default=2048)
             p.add_argument("--workers", type=positive, default=3, help="параллельные запросы к модели")

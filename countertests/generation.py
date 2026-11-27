@@ -9,12 +9,13 @@ from threading import Event
 from urllib.error import HTTPError, URLError
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
+from . import stress
 from .common import freeze, load_inputs, read, write_json
 
 
 ENDPOINT = "https://hack-contest.hse-hack-club.ru/v1/chat/completions"
 MODEL = "Qwen/Qwen3-Coder-Next"
-STRATEGIES = ("control", "predict", "last", "predictlast", "blindcoder", "search")
+STRATEGIES = ("control", "predict", "last", "predictlast", "blindcoder", "search", "oracle", "oracle-slots", "oracle-loop")
 
 PLANNER = (
     "Design one counterexample for this competitive programming submission. Give a short working note "
@@ -39,6 +40,37 @@ SEARCH = (
     "not exact strings. For a performance bug choose one valid expensive case. Always print exactly one complete legal "
     "input, using your strongest fallback if search finds none. Keep the search bounded to one CPU second."
 )
+ORACLE = """During generation you can CALL the actual archived programs, already compiled, as predeclared Python functions:
+run_reference(stdin: str) -> str returns the reference stdout; run_submission(stdin: str) -> str returns this submission's stdout.
+agrees(stdin: str) -> bool runs both programs and compares answers with the task's real local checker, including multiple valid answers. Do not define or import these helpers. Do not reimplement either program.
+Write an actual deterministic stress test: construct varied small, legal, complete input strings and call agrees(candidate) in a loop. When it returns False, immediately print that candidate and stop. Use at most 32 candidate pairs (64 program invocations). Cache/skip duplicates and keep a valid fallback. A check may raise OracleError with a .kind field (for example invalid_input, reference_error or budget); skip unusable samples. For a single canonical output you may call both raw functions and compare whitespace-delimited tokens. For constructive outputs use agrees. Your program takes no stdin. Print exactly one whole chosen input; never print oracle outputs or diagnostics."""
+LOOP = """Write Python code for a DIFFERENTIAL TEST LOOP. Output a JSON object with python_lines (array of executable Python source lines).
+Your Python runs in a judge that ALREADY provides three callable functions. Each takes a str containing a complete legal input:
+run_reference(data) -> str executes the author's correct program and returns stdout.
+run_submission(data) -> str executes the submitted program and returns stdout.
+agrees(data) -> bool checks both using the official task semantics. It reuses their cached stdout. It is required if several outputs may be correct.
+The generator must ACTUALLY CALL these functions at runtime. A generator that only prints an input is incomplete. Never define, mock or import the helpers yourself.
+Use this executable shape and replace make_cases() with your own varied small legal inputs. Choose cases with different structures and mathematical relationships. Stay within 32 pairs.
+fallback = None
+for s in make_cases():
+    try:
+        expected = run_reference(s)
+        actual = run_submission(s)
+        different = expected.split() != actual.split() and not agrees(s)
+    except OracleError as err:
+        if err.kind in ("submission_timeout", "submission_memory"):
+            different = True
+        else:
+            continue
+    if different:
+        print(s, end="")
+        break
+    if fallback is None:
+        fallback = s
+else:
+    if fallback is not None:
+        print(fallback, end="")
+Only print a final input. Do not read stdin and do not reimplement either solution. The submitted source and plan help design make_cases()."""
 FORMAT = {"type": "json_schema", "json_schema": {
     "name": "python_generator", "strict": True,
     "schema": {"type": "object", "properties": {"python_lines": {"type": "array", "items": {"type": "string"}}},
@@ -69,16 +101,20 @@ def _payload(statement, source, strategy, max_tokens, plan=None):
     if plan is None:
         system = PLANNER + (PREDICT if strategy in ("predict", "predictlast") else "")
     else:
-        system = CODER
+        system = {"oracle-slots": stress.INSTRUCTION, "oracle-loop": LOOP}.get(strategy, CODER)
         user += "\n\nUnverified plan from the same model:\n" + plan
-        if strategy in ("last", "predictlast", "search"):
-            user += "\n\nYour task now:\n" + CODER
+        if strategy in ("last", "predictlast", "search", "oracle", "oracle-slots", "oracle-loop"):
+            user += "\n\nYour task now:\n" + system
             if strategy == "search":
                 user += "\n" + SEARCH
+            elif strategy == "oracle-slots":
+                user += "\n" + stress.GUIDE
+            elif strategy == "oracle":
+                user += "\n" + ORACLE
     payload = dict(model=MODEL, temperature=0.6, max_tokens=max_tokens,
                    messages=[dict(role="system", content=system), dict(role="user", content=user)])
     if plan is not None:
-        payload["response_format"] = FORMAT
+        payload["response_format"] = stress.FORMAT if strategy == "oracle-slots" else FORMAT
     return payload
 
 
@@ -157,7 +193,8 @@ def _generate_one(directory, payload, key, stop, text_mode):
         except (KeyError, IndexError, TypeError, ValueError):
             stop.set()
             raise RuntimeError(f"Unexpected team API completion for {directory}") from None
-        result = dict(content=content, code=_decode(content) if structured else "", model=MODEL,
+        decoder = stress.compile_slots if payload.get("response_format") == stress.FORMAT else _decode
+        result = dict(content=content, code=decoder(content) if structured else "", model=MODEL,
                       finish_reason=choice.get("finish_reason"), usage=raw.get("usage"), id=raw.get("id"),
                       request_file=request_file)
         write_json(directory / "response.json", result)
@@ -166,7 +203,7 @@ def _generate_one(directory, payload, key, stop, text_mode):
     raise RuntimeError(f"Team API could not complete the request for {directory}")
 
 
-def generate(archive: Path, run_dir: Path, ids: list[str], strategy: str = "last",
+def generate(archive: Path, run_dir: Path, ids: list[str], strategy: str = "oracle-slots",
              max_tokens: int = 2048, workers: int = 4, reuse_plans: Path | None = None):
     """Fill <id>/plan and <id>/code, skipping compatible cached completions."""
     if strategy not in STRATEGIES or max_tokens < 1 or workers < 1:

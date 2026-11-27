@@ -130,7 +130,7 @@ def compare(task, data):
     return {"status": "judged", "reference": output[:350], "against": results}
 
 
-def score_origin(folder, task, cache):
+def score_origin(folder, task, cache, use_oracles=False):
     reply = folder / "code" / "response.json"
     code = read(reply)["code"] if reply.is_file() else ""
     if not isinstance(code, str):
@@ -141,17 +141,30 @@ def score_origin(folder, task, cache):
     input_path = folder / "input.txt"
     input_path.unlink(missing_ok=True)
     result = {"status": "no_code" if reply.is_file() else "no_response", "against": {}}
-    if code:
+    if code and use_oracles and isinstance(task, dict):
+        result.update(task)
+    elif code:
+        from .oracle_sandbox import OracleError, run_with_oracles
+        from .oracles import ProgramPair
+        pair = ProgramPair(task, folder.name) if use_oracles else None
         try:
-            generator = sandbox.prepare(code, "Python 3", cache)
-            data = sandbox.run(generator, "", 8, 512)
-        except sandbox.SandboxError as exc:
-            result.update(status="generator_" + exc.kind, detail=error_detail(exc))
+            if pair is None:
+                generator = sandbox.prepare(code, "Python 3", cache)
+                data = sandbox.run(generator, "", 8, 512)
+            else:
+                result_run = run_with_oracles(code, cache, pair, max_queries=64)
+                data = result_run.output
+        except (sandbox.SandboxError, OracleError) as exc:
+            status = exc.kind if exc.kind.startswith("generator_") else "generator_" + exc.kind
+            result.update(status=status, detail=error_detail(exc))
         else:
             raw = data.encode()
             input_path.write_bytes(raw)
             result.update(input_sha256=sha256(raw).hexdigest(), bytes=len(raw), preview=data[:220])
             result.update(task if isinstance(task, dict) else compare(task, data))
+        if pair is not None:
+            result["oracles"] = pair.summary()
+            result["oracles"]["printed_known_disagreement"] = result.get("input_sha256") in pair.disagreements
     write_json(folder / "verdict.json", result)
     return result
 
@@ -183,7 +196,7 @@ def score(archive: Path, run_dir: Path, jobs: int = 2):
                     task = {"status": "outside_checker", "detail": str(exc)}
                 except sandbox.SandboxError as exc:
                     task = {"status": "reference_error", "detail": error_detail(exc)}
-            return {pid: score_origin(run_dir / pid, task, cache / "generators") for pid in origins}
+            return {pid: score_origin(run_dir / pid, task, cache / "generators", protocol.get("strategy") in ("oracle", "oracle-slots", "oracle-loop")) for pid in origins}
 
         rows = {}
         with ThreadPoolExecutor(max_workers=jobs) as pool:
