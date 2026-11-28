@@ -8,12 +8,13 @@ from pathlib import Path
 from urllib.parse import quote
 
 from .common import read
+from .judge import SUCCESS
 
 
-SUCCESS = {"WA", "TL", "ML"}
 LABELS = {
     "AC": "Ответ принят",
     "WA": "Неверный ответ",
+    "RE": "Ошибка исполнения посылки",
     "TL": "Превышено время",
     "ML": "Превышена память",
     "invalid_input": "Вход нарушает ограничения",

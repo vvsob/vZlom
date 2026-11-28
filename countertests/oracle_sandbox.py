@@ -14,6 +14,7 @@ import time
 import uuid
 
 from . import sandbox
+from .families import SANDBOX_HELPER
 
 _MAX_BYTES = 8 * 1024 * 1024
 _MAX_TRAFFIC = 64 * 1024 * 1024
@@ -91,9 +92,11 @@ def run_submission(stdin):
 def agrees(stdin):
     return _ask("compare", stdin)
 
+''' + SANDBOX_HELPER + '''
 generator_globals = {"__name__": "__main__", "__file__": "<generator>",
                      "run_reference": run_reference, "run_submission": run_submission,
-                     "agrees": agrees, "OracleError": OracleError}
+                     "agrees": agrees, "select_case": select_case, "select_seeded": select_seeded,
+                     "OracleError": OracleError}
 try:
     exec(compile(_source, "<generator>", "exec"), generator_globals)
 except OracleError as exc:
@@ -222,7 +225,7 @@ def _exchange(proc, callback, max_queries, deadline, calls):
     return diagnostics.decode(errors="replace")[-650:]
 
 
-def run_with_oracles(source, workdir, callback, max_queries=64):
+def run_with_oracles(source, workdir, callback, max_queries=64, *, wall_seconds=None):
     """Execute a generator with run_reference, run_submission and agrees.
 
     callback(kind, stdin) returns text for reference/submission, bool for compare,
@@ -233,13 +236,17 @@ def run_with_oracles(source, workdir, callback, max_queries=64):
     """
     if type(max_queries) is not int or not 0 <= max_queries <= 1024:
         raise ValueError("max_queries must be an integer in 0..1024")
+    if wall_seconds is None:
+        wall_seconds = _WALL
+    if type(wall_seconds) is not int or not 1 <= wall_seconds <= 300:
+        raise ValueError("wall_seconds must be an integer in 1..300")
     calls = Counter()
     workdir = Path(workdir)
     workdir.mkdir(parents=True, exist_ok=True)
     manager_env = {key: os.environ[key] for key in ("XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS", "HOME") if key in os.environ}
     manager_env.update(LC_ALL="C", PATH="/usr/bin")
     unit = "countertests-oracle-" + uuid.uuid4().hex + ".service"
-    deadline = time.monotonic() + _WALL
+    deadline = time.monotonic() + wall_seconds
     with tempfile.TemporaryDirectory(dir=workdir) as name:
         folder = Path(name).resolve()
         program = folder / "generator.py"
@@ -252,7 +259,7 @@ def run_with_oracles(source, workdir, callback, max_queries=64):
                "--unit=" + unit, "--service-type=exec", "--working-directory=" + str(folder),
                "-p", "NoNewPrivileges=yes", "-p", "UMask=0077", "-p", "TasksMax=2",
                "-p", "KillMode=control-group", "-p", "MemoryMax=512M", "-p", "MemorySwapMax=0",
-               "-p", "OOMPolicy=kill", "-p", f"RuntimeMaxSec={_WALL}", "-p", "TimeoutStopSec=200ms",
+               "-p", "OOMPolicy=kill", "-p", f"RuntimeMaxSec={wall_seconds}", "-p", "TimeoutStopSec=200ms",
                sandbox._PYTHON, "-I", "-S", str(sandbox._HELPER), "python", str(_CPU),
                "512", str(_MAX_BYTES), sandbox._PYTHON, "-I", "-B", "-S", str(program)]
         try:

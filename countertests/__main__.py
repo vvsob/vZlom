@@ -5,7 +5,8 @@ from pathlib import Path
 import sys
 from zipfile import BadZipFile
 
-from . import common, generation, judge, report
+from . import common, generation, judge, report, rounds, strict
+from .completion_cache import CompletionCache
 
 
 def parser():
@@ -17,11 +18,20 @@ def parser():
         p.add_argument("--archive", required=True, type=Path)
         p.add_argument("--run-dir", required=True, type=Path)
         if name != "judge":
-            p.add_argument("--strategy", choices=generation.STRATEGIES, default="oracle-slots")
+            p.add_argument("--policy", choices=("default", "search", "adaptive", "portfolio", "balanced16", "mix16", "fast16", "explore", "diverse16", "quickcheck", "cascade16", "sprint16", "fast16draw", "coverage16", "grammar", "grammar16"),
+                           help="фиксированная политика генерации для всех посылок")
+            p.add_argument("--strict-own", action=argparse.BooleanOptionalAction, default=None,
+                           help="последовательно перепроверять ресурсные сбои и сохранять хеши нестабильных входов")
+            p.add_argument("--ac-veto-file", type=Path, help="JSON с архивным SHA-256 и парами id,sha256 ранее принятых входов")
             p.add_argument("--ids", nargs="+", help="например 1-1 4-3; по умолчанию все")
-            p.add_argument("--max-tokens", type=positive, default=2048)
+            p.add_argument("--max-tokens", type=positive)
             p.add_argument("--workers", type=positive, default=3, help="параллельные запросы к модели")
-            p.add_argument("--reuse-plans", type=Path, help="каталог прогона с теми же планирующими запросами")
+        if name == "run":
+            p.add_argument("--completion-cache", nargs="+", type=Path, metavar="RUN",
+                           help="использовать сохранённые ответы на точные запросы для портфельного прогона")
+            p.add_argument("--rounds", type=positive, choices=range(1, rounds.MAX_ROUNDS + 1), metavar="1..16",
+                           help="предел автоматических попыток на посылку")
+            p.add_argument("--target-own", type=positive, help="остановиться после раунда с этим покрытием")
         if name != "generate":
             p.add_argument("--jobs", type=positive, default=2, help="число параллельных локальных проверок")
     p = commands.add_parser("compare", help="сопоставить два проверенных прогона")
@@ -56,28 +66,60 @@ def execute(args):
         fingerprint = common.digest(archive)
         if args.command in ("generate", "run"):
             cases = common.load_inputs(archive)
-            ids = args.ids or list(cases)
+            saved = common.read(root / "protocol.json") if (root / "protocol.json").exists() else {}
+            policy = args.policy or (saved.get("policy", "default") if saved else "portfolio")
+            strict_enabled = args.strict_own
+            if strict_enabled is None:
+                strict_enabled = (saved.get("strict_own", False) if saved else policy in rounds.COMPOSITE_POLICIES) or bool(args.ac_veto_file)
+            max_tokens = args.max_tokens or saved.get("max_tokens", generation.DEFAULT_MAX_TOKENS)
+            ids = args.ids or saved.get("ids", list(cases))
             if len(set(ids)) != len(ids) or set(ids) - set(cases):
                 raise ValueError("Неизвестные или повторяющиеся идентификаторы посылок")
             selected = set(ids)
             ids = [pid for pid in cases if pid in selected]
             tasks = {p.split("-")[0] for p in ids}
-            protocol = dict(version=1, archive_sha256=fingerprint, ids=ids,
+            protocol = dict(version=2, archive_sha256=fingerprint, ids=ids,
                             target_ids=[p for p in cases if p.split("-")[0] in tasks],
-                            strategy=args.strategy, model=generation.MODEL,
-                            endpoint=generation.ENDPOINT, max_tokens=args.max_tokens)
+                            strategy=generation.PROTOCOL, model=generation.MODEL,
+                            endpoint=generation.ENDPOINT, max_tokens=max_tokens)
+            if policy != "default":
+                protocol["policy"] = policy
+            if strict_enabled:
+                protocol["strict_own"] = True
+            if args.ac_veto_file:
+                if not strict_enabled:
+                    raise ValueError("Файл AC-входов требует строгого режима")
+                normalized = strict.import_veto(args.ac_veto_file, fingerprint, cases)
+                if saved and "ac_veto_sha256" not in saved:
+                    raise ValueError("Добавлять AC-файл можно только при создании прогона")
+                common.freeze(root / "strict-ac-veto.json", normalized)
+                protocol["ac_veto_sha256"] = common.digest(root / "strict-ac-veto.json")
+            elif "ac_veto_sha256" in saved:
+                protocol["ac_veto_sha256"] = saved["ac_veto_sha256"]
             common.freeze(root / "protocol.json", protocol)
-            if args.reuse_plans:
-                parent = common.read(args.reuse_plans / "protocol.json")
-                if parent["archive_sha256"] != fingerprint or not set(ids).issubset(parent["ids"]):
-                    raise ValueError("Сохранённые планы относятся к другому архиву или набору посылок")
-                if args.reuse_plans.resolve() == root:
-                    raise ValueError("Для повторного использования планов нужен отдельный исходный прогон")
-            generation.generate(archive, root, ids, args.strategy, args.max_tokens, args.workers, args.reuse_plans)
+            if args.command == "generate":
+                rounds.first_round(archive, root, protocol, args.workers)
         if args.command in ("judge", "run"):
             if common.read(root / "protocol.json")["archive_sha256"] != fingerprint:
                 raise ValueError("Контрольная сумма входного архива изменилась")
-            judge.score(archive, root, args.jobs)
+            protocol = common.read(root / "protocol.json")
+            if protocol.get("version", 1) < 2:
+                judge.score(archive, root, args.jobs)
+            elif args.command == "run":
+                settings = common.read(root / "policy.json") if (root / "policy.json").exists() else {}
+                caches = args.completion_cache or settings.get("completion_caches", [])
+                limit = args.rounds or settings.get("rounds", rounds.MAX_ROUNDS)
+                if not 1 <= limit <= rounds.MAX_ROUNDS:
+                    raise ValueError("Этот сохранённый прогон превышает предел в 16 раундов. Для новой генерации выберите новый каталог.")
+                target = args.target_own or settings.get("target_own")
+                if caches and protocol.get("policy") not in rounds.COMPOSITE_POLICIES:
+                    raise ValueError("Кэш прежних ответов доступен для портфельного прогона")
+                cache = CompletionCache(caches, protocol, root) if caches else None
+                rounds.evaluate(archive, root, protocol, workers=args.workers, jobs=args.jobs,
+                                max_rounds=limit, target=target, completion_cache=cache)
+            else:
+                limit = common.read(root / "policy.json")["rounds"] if (root / "policy.json").exists() else 1
+                rounds.evaluate(archive, root, protocol, jobs=args.jobs, max_rounds=limit)
             m = common.read(root / "metrics.json")
             p = common.read(root / "protocol.json")
             print(f"Собственные тесты: {len(m['own'])}/{len(p['ids'])}. С переносом: {len(m['pooled'])}/{len(p['target_ids'])}.")

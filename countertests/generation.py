@@ -9,37 +9,29 @@ from threading import Event
 from urllib.error import HTTPError, URLError
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
-from . import stress
+from . import coverage, diverse, explore, search, stress
 from .common import freeze, load_inputs, read, write_json
 
 
 ENDPOINT = "https://hack-contest.hse-hack-club.ru/v1/chat/completions"
 MODEL = "Qwen/Qwen3-Coder-Next"
-STRATEGIES = ("control", "predict", "last", "predictlast", "blindcoder", "search", "oracle", "oracle-slots", "oracle-loop")
+PROTOCOL = "autonomous-plan-code"
+DEFAULT_MAX_TOKENS = 4096
+PLAN_INSTRUCTION = (
+    "Given the problem and the submission, develop your own plan for a Python generator that prints "
+    "one legal counterexample. Return only your plan in plain text. The generator can call "
+    "run_reference, run_submission and agrees on complete inputs."
+)
+INSTRUCTION = (
+    "Find a counterexample to the submitted program. Return Python 3 code that prints one complete legal "
+    "input on which the submission fails. Return JSON with python_lines, an array of source lines. "
+    "The generator has no stdin. The following functions are available: run_reference(data: str) -> str "
+    "and run_submission(data: str) -> str return stdout; agrees(data: str) -> bool checks the submission "
+    "with the task checker. Each data argument is a complete input. Calls may raise OracleError with a "
+    "kind attribute. The generator has 64 function calls and 64 underlying program runs in total."
+)
 
-PLANNER = (
-    "Design one counterexample for this competitive programming submission. Give a short working note "
-    "(up to 140 words) with exact input or a precise construction. "
-    "Identify a suspicious branch, boundary or resource bottleneck. Choose a concrete legal test likely to expose it."
-)
-PREDICT = (
-    " Before committing, explicitly derive the correct answer and trace the exact submitted answer on that same input. "
-    "If they agree or are both permitted, revise the witness. For a resource failure justify the operation or allocation count instead."
-)
-CODER = (
-    "Write a standalone Python 3 generator that prints exactly one complete legal input for the supplied contest task. "
-    "Use the planning note critically. Return only JSON with python_lines, an array of executable Python lines, "
-    'including indentation. Example: {"python_lines":["n = 3","print(n)","print(*range(1,n+1))"]}. '
-    "No stdin, files, processes or network. Avoid prose. If the task is single case, print only one case. "
-    "Use a fixed seed for randomness."
-)
-SEARCH = (
-    "Use the budget inside your Python generator to search for a witness instead of copying the first proposed example. "
-    "For small inputs implement a cheap independent specification and the relevant part of the submitted algorithm; "
-    "generate varied legal inputs and print the first difference. For constructive tasks compare feasibility or objective, "
-    "not exact strings. For a performance bug choose one valid expensive case. Always print exactly one complete legal "
-    "input, using your strongest fallback if search finds none. Keep the search bounded to one CPU second."
-)
+# Kept for replay of the historical archive_cycles study.
 ORACLE = """During generation you can CALL the actual archived programs, already compiled, as predeclared Python functions:
 run_reference(stdin: str) -> str returns the reference stdout; run_submission(stdin: str) -> str returns this submission's stdout.
 agrees(stdin: str) -> bool runs both programs and compares answers with the task's real local checker, including multiple valid answers. Do not define or import these helpers. Do not reimplement either program.
@@ -94,28 +86,40 @@ def _credential():
     return key
 
 
-def _payload(statement, source, strategy, max_tokens, plan=None):
-    user = "Problem statement\n" + statement
-    if plan is None or strategy != "blindcoder":
-        user += "\n\nSubmitted program\n" + source
+def _payload(statement, source, max_tokens, plan=None, retry=None):
+    if retry and "grammar_round" in retry:
+        from . import grammar
+        return grammar.payload(statement, source, MODEL, max_tokens, plan, retry)
+    if retry and "coverage_round" in retry:
+        return coverage.payload(statement, source, MODEL, max_tokens, plan, retry)
+    if retry and "quickcheck_round" in retry:
+        from . import quickcheck
+        return quickcheck.payload(statement, source, MODEL, max_tokens, plan, retry)
+    if retry and "diverse_round" in retry:
+        return diverse.payload(statement, source, MODEL, max_tokens, plan, retry)
+    if retry and "explore_round" in retry:
+        return explore.payload(statement, source, MODEL, max_tokens, plan, retry)
+    if retry and "search_round" in retry:
+        return search.payload(statement, source, MODEL, max_tokens, plan, retry)
+    user = "Problem statement\n" + statement + "\n\nSubmitted program\n" + source
     if plan is None:
-        system = PLANNER + (PREDICT if strategy in ("predict", "predictlast") else "")
-    else:
-        system = {"oracle-slots": stress.INSTRUCTION, "oracle-loop": LOOP}.get(strategy, CODER)
-        user += "\n\nUnverified plan from the same model:\n" + plan
-        if strategy in ("last", "predictlast", "search", "oracle", "oracle-slots", "oracle-loop"):
-            user += "\n\nYour task now:\n" + system
-            if strategy == "search":
-                user += "\n" + SEARCH
-            elif strategy == "oracle-slots":
-                user += "\n" + stress.GUIDE
-            elif strategy == "oracle":
-                user += "\n" + ORACLE
-    payload = dict(model=MODEL, temperature=0.6, max_tokens=max_tokens,
-                   messages=[dict(role="system", content=system), dict(role="user", content=user)])
-    if plan is not None:
-        payload["response_format"] = stress.FORMAT if strategy == "oracle-slots" else FORMAT
-    return payload
+        instruction = PLAN_INSTRUCTION
+        if retry:
+            instruction += " " + retry["instruction"]
+            user += "\n\nYour earlier plan for this submission\n" + retry["plan"]
+            user += "\n\nLocal execution status\n" + json.dumps(retry["observation"])
+        return dict(model=MODEL, temperature=0.6, max_tokens=max_tokens,
+                    messages=[dict(role="system", content=instruction), dict(role="user", content=user)])
+    instruction = INSTRUCTION
+    if retry and retry.get("coder_instruction"):
+        instruction += " " + retry["coder_instruction"]
+    user += "\n\nYour plan from the previous request\n" + plan
+    if retry and retry.get("explicit_code_format"):
+        user += ("\n\nNow return executable Python 3 source in python_lines. Each item is one line of "
+                 "source code with indentation. Your code must print the complete input when executed. "
+                 "If the plan already gives a literal input, write Python code that prints it.")
+    return dict(model=MODEL, temperature=0.6, max_tokens=max_tokens, response_format=FORMAT,
+                messages=[dict(role="system", content=instruction), dict(role="user", content=user)])
 
 
 def _decode(content):
@@ -149,7 +153,27 @@ def _post(payload, key):
         return json.load(response)
 
 
-def _generate_one(directory, payload, key, stop, text_mode):
+def _code_from(content, payload, mode):
+    if payload.get("response_format") == stress.FORMAT:
+        return stress.compile_slots(content)
+    if mode == "grammar-draw":
+        from . import grammar
+        return grammar.compile_constructor(content, mode)
+    if mode == coverage.MODE:
+        return coverage.compile_constructor(content)
+    if mode == "quick-draw":
+        from . import quickcheck
+        return quickcheck.compile_constructor(content, mode)
+    if mode == diverse.MODE:
+        return diverse.compile_constructor(content)
+    if mode and mode.startswith("explore-"):
+        return explore.compile_constructor(content, mode)
+    if mode:
+        return search.compile_constructor(content, mode)
+    return _decode(content)
+
+
+def _generate_one(directory, payload, key, stop, text_mode, code_mode=None):
     structured = "response_format" in payload
     text_file = directory / "request-text.json"
     for attempt in range(4):
@@ -186,15 +210,15 @@ def _generate_one(directory, payload, key, stop, text_mode):
         try:
             choice = raw["choices"][0]
             content = choice["message"]["content"]
-            if not isinstance(content, str):
+            if not isinstance(content, str) or (not structured and not code_mode and not content.strip()):
                 raise ValueError
             if raw.get("model", MODEL) != MODEL:
                 raise ValueError
         except (KeyError, IndexError, TypeError, ValueError):
             stop.set()
             raise RuntimeError(f"Unexpected team API completion for {directory}") from None
-        decoder = stress.compile_slots if payload.get("response_format") == stress.FORMAT else _decode
-        result = dict(content=content, code=decoder(content) if structured else "", model=MODEL,
+        code = _code_from(content, payload, code_mode) if structured or code_mode else ""
+        result = dict(content=content, code=code, model=MODEL,
                       finish_reason=choice.get("finish_reason"), usage=raw.get("usage"), id=raw.get("id"),
                       request_file=request_file)
         write_json(directory / "response.json", result)
@@ -203,50 +227,61 @@ def _generate_one(directory, payload, key, stop, text_mode):
     raise RuntimeError(f"Team API could not complete the request for {directory}")
 
 
-def generate(archive: Path, run_dir: Path, ids: list[str], strategy: str = "oracle-slots",
-             max_tokens: int = 2048, workers: int = 4, reuse_plans: Path | None = None):
-    """Fill <id>/plan and <id>/code, skipping compatible cached completions."""
-    if strategy not in STRATEGIES or max_tokens < 1 or workers < 1:
-        raise ValueError("Unknown strategy or nonpositive token/worker limit")
+def generate(archive: Path, run_dir: Path, ids: list[str], max_tokens: int = DEFAULT_MAX_TOKENS, workers: int = 4,
+             retries=None, completion_cache=None):
+    """Request one independently written generator per submission."""
+    if max_tokens < 1 or workers < 1:
+        raise ValueError("Token and worker limits must be positive")
     items = load_inputs(archive)
     if len(ids) != len(set(ids)) or any(pid not in items for pid in ids):
         raise ValueError("Submission IDs must be distinct and present in the archive")
     stop, text_mode = Event(), Event()
-    key = None
     for stage in ("plan", "code"):
         pending = []
         for pid in ids:
             directory = run_dir / pid / stage
             directory.mkdir(parents=True, exist_ok=True)
-            notes = None if stage == "plan" else read(run_dir / pid / "plan/response.json")["content"]
-            payload = _payload(*items[pid], strategy, max_tokens, notes)
+            plan = read(run_dir / pid / "plan/response.json")["content"] if stage == "code" else None
+            retry = retries[pid] if retries else None
+            mode = None
+            if stage == "code" and retry and "search_round" in retry:
+                mode = retry.get("mode") or search.mode_at(retry["search_round"])
+            payload = _payload(*items[pid], max_tokens, plan, retry)
             freeze(directory / "request.json", payload)
             res = directory / "response.json"
             if res.exists():
                 saved = read(res)
                 if (saved.get("model") != MODEL or not isinstance(saved.get("content"), str)
-                        or not isinstance(saved.get("code"), str)):
+                        or (stage == "plan" and not saved["content"].strip())
+                        or (stage == "code" and saved.get("code") != _code_from(saved["content"], payload, mode))):
                     raise ValueError(f"Invalid cached response at {res}")
                 if saved.get("request_file") == "request-text.json":
                     text_mode.set()
-                continue
-            if stage == "plan" and reuse_plans is not None:
-                parent = reuse_plans / pid / "plan"
-                if read(parent / "request.json") != payload:
-                    raise ValueError(f"Reused plan request differs for {pid}")
-                shared = read(parent / "response.json")
-                if shared.get("model") != MODEL or not isinstance(shared.get("content"), str):
-                    raise ValueError(f"Invalid saved plan for {pid}")
-                write_json(res, dict(content=shared["content"], code="", model=MODEL,
-                                     reused=True, finish_reason=shared.get("finish_reason"), id=shared.get("id")))
-                continue
-            pending.append((directory, payload))
+            else:
+                request_name = "request.json"
+                actual = payload
+                if "response_format" in payload and (text_mode.is_set() or (directory / "request-text.json").exists()):
+                    actual = {k: v for k, v in payload.items() if k != "response_format"}
+                    request_name = "request-text.json"
+                hit = completion_cache.lookup(pid, stage, actual) if completion_cache else None
+                if hit is None:
+                    pending.append((directory, payload, mode))
+                    continue
+                source, response = hit
+                freeze(directory / request_name, actual)
+                content = response["content"]
+                write_json(res, dict(model=MODEL, content=content,
+                                     code=_code_from(content, payload, mode) if stage == "code" else "",
+                                     finish_reason=response.get("finish_reason"), id=response.get("id"),
+                                     usage=None, cached_usage=response.get("cached_usage") or response.get("usage"),
+                                     cached_from=str(source), request_file=request_name))
         if pending:
-            if key is None:
-                key = _credential()
+            key = _credential()
+
             def send(pair):
-                _generate_one(*pair, key, stop, text_mode)
-            # Probe before parallel work to catch quota and capability errors early.
+                directory, request, mode = pair
+                _generate_one(directory, request, key, stop, text_mode, mode)
+
             send(pending[0])
             with ThreadPoolExecutor(max_workers=workers) as pool:
                 list(pool.map(send, pending[1:]))

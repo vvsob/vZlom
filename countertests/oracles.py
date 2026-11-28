@@ -7,9 +7,10 @@ from .oracle_sandbox import OracleError
 
 
 class ProgramPair:
-    def __init__(self, task, pid, max_runs=64):
+    def __init__(self, task, pid, max_runs=64, on_accept=None):
         self.task = task
         self.submission = task.submissions[pid]
+        self.on_accept = on_accept
         self.max_runs = max_runs
         self.runs = Counter()
         self.calls = Counter()
@@ -69,7 +70,7 @@ class ProgramPair:
         except (ValueError, IndexError, checks.UnsupportedCheck):
             raise OracleError("reference_error", "invalid reference answer") from None
         submitted, error = self._run("submission", data, digest)
-        if error and error not in ("timeout", "memory"):
+        if error and error not in ("timeout", "memory", "runtime"):
             raise OracleError("submission_" + error, "submission did not return a comparable answer")
         if error:
             matches = False
@@ -80,6 +81,8 @@ class ProgramPair:
                 matches = False
         if not matches:
             self.disagreements.add(digest)
+        elif self.on_accept is not None:
+            self.on_accept(digest)
         return matches
 
     def summary(self):
