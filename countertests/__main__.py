@@ -5,7 +5,7 @@ from pathlib import Path
 import sys
 from zipfile import BadZipFile
 
-from . import common, generation, judge, report, rounds, strict
+from . import common, generation, report, rounds, strict
 from .completion_cache import CompletionCache
 
 
@@ -66,7 +66,7 @@ def execute(args):
         fingerprint = common.digest(archive)
         if args.command in ("generate", "run"):
             cases = common.load_inputs(archive)
-            saved = common.read(root / "protocol.json") if (root / "protocol.json").exists() else {}
+            saved = common.read_protocol(root) if (root / "protocol.json").exists() else {}
             policy = args.policy or (saved.get("policy", "default") if saved else "portfolio")
             strict_enabled = args.strict_own
             if strict_enabled is None:
@@ -100,12 +100,10 @@ def execute(args):
             if args.command == "generate":
                 rounds.first_round(archive, root, protocol, args.workers)
         if args.command in ("judge", "run"):
-            if common.read(root / "protocol.json")["archive_sha256"] != fingerprint:
+            protocol = common.read_protocol(root)
+            if protocol["archive_sha256"] != fingerprint:
                 raise ValueError("Контрольная сумма входного архива изменилась")
-            protocol = common.read(root / "protocol.json")
-            if protocol.get("version", 1) < 2:
-                judge.score(archive, root, args.jobs)
-            elif args.command == "run":
+            if args.command == "run":
                 settings = common.read(root / "policy.json") if (root / "policy.json").exists() else {}
                 caches = args.completion_cache or settings.get("completion_caches", [])
                 limit = args.rounds or settings.get("rounds", rounds.MAX_ROUNDS)
@@ -121,7 +119,7 @@ def execute(args):
                 limit = common.read(root / "policy.json")["rounds"] if (root / "policy.json").exists() else 1
                 rounds.evaluate(archive, root, protocol, jobs=args.jobs, max_rounds=limit)
             m = common.read(root / "metrics.json")
-            p = common.read(root / "protocol.json")
+            p = protocol
             print(f"Собственные тесты: {len(m['own'])}/{len(p['ids'])}. С переносом: {len(m['pooled'])}/{len(p['target_ids'])}.")
             print(root / "metrics.json")
 

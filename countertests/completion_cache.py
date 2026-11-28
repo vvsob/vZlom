@@ -2,7 +2,7 @@
 import json
 from pathlib import Path
 
-from .common import read
+from .common import read, read_protocol
 
 
 def canonical(payload):
@@ -16,7 +16,7 @@ class CompletionCache:
             root = Path(root).resolve(strict=True)
             if root == destination.resolve():
                 raise ValueError("The destination cannot be its own completion cache")
-            source = read(root / "protocol.json")
+            source = read_protocol(root)
             for field in ("endpoint", "model", "archive_sha256"):
                 if source.get(field) != protocol[field]:
                     raise ValueError(f"Completion cache has incompatible {field}: {root}")

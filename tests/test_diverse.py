@@ -15,7 +15,7 @@ class DiverseTests(unittest.TestCase):
             make_archive(archive)
             pid = "2-1"
             protocol = dict(ids=[pid], target_ids=[pid], max_tokens=4096, policy="diverse16",
-                            strategy=generation.PROTOCOL, archive_sha256=common.digest(archive))
+                            version=2, strategy=generation.PROTOCOL, archive_sha256=common.digest(archive))
             raw = iter(["first plan", "def make_cases():\n    yield '6\\n6\\n'", "another plan",
                         "def cases_a(seed, scale):\n    return '6\\n6\\n'\n"
                         "def cases_b(seed, scale):\n    return '8\\n8\\n'\n"

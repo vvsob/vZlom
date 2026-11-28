@@ -7,7 +7,7 @@ import os
 from pathlib import Path
 from urllib.parse import quote
 
-from .common import read
+from .common import read, read_protocol
 from .judge import SUCCESS
 
 
@@ -70,7 +70,7 @@ class _Run:
 
     @classmethod
     def load(cls, path):
-        protocol = read(path / "protocol.json")
+        protocol = read_protocol(path)
         metrics = read(path / "metrics.json")
         cohort = _ids(protocol["ids"], "ids")
         targets = _ids(protocol["target_ids"], "target_ids")

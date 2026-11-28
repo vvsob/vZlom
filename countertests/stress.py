@@ -9,23 +9,6 @@ FORMAT = {"type": "json_schema", "json_schema": {
         key: {"type": "array", "items": {"type": "string"}} for key in SLOTS},
         "required": list(SLOTS), "additionalProperties": False},
 }}
-INSTRUCTION = (
-    'Write a standalone Python 3 generator that prints exactly one complete legal input for the '
-    'supplied contest task. Use the planning note critically. Return only a JSON object with eight '
-    'fields slot_0 through slot_7. Each field is an array of executable Python 3 lines including '
-    'indentation. The runner picks one field before execution. Every field is a separate, '
-    'independent program. There is NO trial variable, no stdin, no argument or external '
-    'information. Example for one field: "slot_0":["n=3","print(n)","print(*range(1,n+1))"]. No '
-    'stdin, files, processes or network. Avoid prose. If the task is single case, print only one '
-    'case. Use a fixed seed for randomness.'
-)
-GUIDE = (
-    'Write all eight short programs, at most twelve lines each: slot_0 implements the strongest '
-    'concrete counterexample and slot_1 through slot_7 produce DISTINCT alternative inputs. Cover '
-    'small, structured, random and boundary cases, changing shape, scale and values. Each program '
-    'alone must print exactly ONE whole legal input, obeying every constraint. Do not implement '
-    'the submitted solution or print answers.'
-)
 
 
 def compile_slots(content):

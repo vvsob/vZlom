@@ -35,7 +35,7 @@ class CoverageTests(unittest.TestCase):
             make_archive(archive)
             pid = "2-1"
             protocol = dict(ids=[pid], target_ids=[pid], max_tokens=4096, policy="coverage16",
-                            strategy=generation.PROTOCOL, archive_sha256=common.digest(archive))
+                            version=2, strategy=generation.PROTOCOL, archive_sha256=common.digest(archive))
             raw = iter(["first plan", "def make_cases():\n    yield '6\\n6\\n'", "second plan",
                         "def make_case(seed, scale):\n    return '6\\n6\\n'", "control values",
                         "def bounds():\n    return {'a': (6, 9), 'b': (6, 9)}\n"

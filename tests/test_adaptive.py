@@ -50,7 +50,7 @@ class AdaptiveTests(unittest.TestCase):
                 z.writestr("2/2-1.py", "print(min(int(input()),int(input())))")
             out = root / "run"
             ids = ["2-1"]
-            protocol = dict(ids=ids, target_ids=ids, policy="adaptive", strategy=generation.PROTOCOL,
+            protocol = dict(ids=ids, target_ids=ids, policy="adaptive", version=2, strategy=generation.PROTOCOL,
                             max_tokens=4096, archive_sha256=digest(archive))
             def post(request, key):
                 system, user = (m["content"] for m in request["messages"])

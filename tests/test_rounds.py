@@ -24,7 +24,7 @@ class RoundTests(unittest.TestCase):
                 z.writestr("2/2-1.py", "print(0)")
                 z.writestr("2/2-2.py", "print(min(int(input()), int(input())))")
             ids = ["2-1", "2-2"]
-            protocol = dict(ids=ids, target_ids=ids, strategy=generation.PROTOCOL, archive_sha256=digest(archive),
+            protocol = dict(ids=ids, target_ids=ids, version=2, strategy=generation.PROTOCOL, archive_sha256=digest(archive),
                             max_tokens=4096)
             def reply(payload, key):
                 user = payload["messages"][1]["content"]

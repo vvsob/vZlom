@@ -9,7 +9,7 @@ from tempfile import TemporaryDirectory
 from zipfile import ZipFile
 
 from . import checks, families, sandbox
-from .common import digest, read, write_json
+from .common import digest, read, read_protocol, write_json
 
 
 SUCCESS = {"WA", "RE", "TL", "ML"}
@@ -136,7 +136,7 @@ def compare(task, data, targets=None):
     return {"status": "judged", "reference": output[:350], "against": results}
 
 
-def score_origin(folder, task, cache, use_oracles=False, own_only=False, *, budget=None, strict=None, trace_hashes=False):
+def score_origin(folder, task, cache, *, own_only=False, budget=None, strict=None, trace_hashes=False):
     reply = folder / "code" / "response.json"
     code = read(reply)["code"] if reply.is_file() else ""
     if not isinstance(code, str):
@@ -147,7 +147,7 @@ def score_origin(folder, task, cache, use_oracles=False, own_only=False, *, budg
     input_path = folder / "input.txt"
     input_path.unlink(missing_ok=True)
     result = {"status": "no_code" if reply.is_file() else "no_response", "against": {}}
-    if code and use_oracles and isinstance(task, dict):
+    if code and isinstance(task, dict):
         result.update(task)
     elif code:
         from .oracle_sandbox import OracleError, run_with_oracles
@@ -161,15 +161,11 @@ def score_origin(folder, task, cache, use_oracles=False, own_only=False, *, budg
                     strict.record(folder.name, h, "AC", folder / "code/response.json")
                 if trace_hashes:
                     accepted.add(h)
-        pair = ProgramPair(task, folder.name, max_runs=budget["max_runs"], on_accept=on_accept) if use_oracles else None
+        pair = ProgramPair(task, folder.name, max_runs=budget["max_runs"], on_accept=on_accept)
         try:
-            if pair is None:
-                generator = sandbox.prepare(code, "Python 3", cache)
-                data = sandbox.run(generator, "", 8, 512)
-            else:
-                result_run = run_with_oracles(code, cache, pair, max_queries=budget["max_queries"],
-                                              wall_seconds=budget["wall_seconds"])
-                data = result_run.output
+            result_run = run_with_oracles(code, cache, pair, max_queries=budget["max_queries"],
+                                          wall_seconds=budget["wall_seconds"])
+            data = result_run.output
         except (sandbox.SandboxError, OracleError) as exc:
             status = exc.kind if exc.kind.startswith("generator_") else "generator_" + exc.kind
             result.update(status=status, detail=error_detail(exc))
@@ -177,15 +173,14 @@ def score_origin(folder, task, cache, use_oracles=False, own_only=False, *, budg
             raw = data.encode()
             input_path.write_bytes(raw)
             result.update(input_sha256=sha256(raw).hexdigest(), bytes=len(raw), preview=data[:220])
-            result.update(task if isinstance(task, dict) else compare(task, data, {folder.name} if own_only else None))
-        if pair is not None:
-            result["oracles"] = pair.summary()
-            if trace_hashes:
-                result["oracles"].update(accepted_sha256=sorted(accepted),
-                                         disagreement_sha256=sorted(pair.disagreements))
-            if budget != families.DEFAULT_BUDGET:
-                result["oracles"]["budget"] = budget
-            result["oracles"]["printed_known_disagreement"] = result.get("input_sha256") in pair.disagreements
+            result.update(compare(task, data, {folder.name} if own_only else None))
+        result["oracles"] = pair.summary()
+        if trace_hashes:
+            result["oracles"].update(accepted_sha256=sorted(accepted),
+                                     disagreement_sha256=sorted(pair.disagreements))
+        if budget != families.DEFAULT_BUDGET:
+            result["oracles"]["budget"] = budget
+        result["oracles"]["printed_known_disagreement"] = result.get("input_sha256") in pair.disagreements
     write_json(folder / "verdict.json", result)
     return result
 
@@ -193,7 +188,7 @@ def score_origin(folder, task, cache, use_oracles=False, own_only=False, *, budg
 def score(archive: Path, run_dir: Path, jobs: int = 2, *, own_only=False, strict=None):
     """Verify one generated input per selected origin. Return and persist coverage."""
     archive, run_dir = Path(archive), Path(run_dir)
-    protocol = read(run_dir / "protocol.json")
+    protocol = read_protocol(run_dir)
     if digest(archive) != protocol["archive_sha256"]:
         raise ValueError("archive digest differs from the run protocol")
     ids = protocol["ids"]
@@ -219,11 +214,10 @@ def score(archive: Path, run_dir: Path, jobs: int = 2, *, own_only=False, strict
                     task = {"status": "outside_checker", "detail": str(exc)}
                 except sandbox.SandboxError as exc:
                     task = {"status": "reference_error", "detail": error_detail(exc)}
-            use_oracles = protocol.get("strategy") in ("autonomous-plan-code", "autonomous", "oracle", "oracle-slots", "oracle-loop")
             rows = {}
             for pid in origins:
                 wide = modes.get(pid, {}).get("mode") == "wide"
-                rows[pid] = score_origin(run_dir / pid, task, cache / "generators", use_oracles, own_only,
+                rows[pid] = score_origin(run_dir / pid, task, cache / "generators", own_only=own_only,
                                          budget=families.WIDE_BUDGET if wide else budget, strict=strict,
                                          trace_hashes=protocol.get("trace_probe_hashes", False))
             return rows

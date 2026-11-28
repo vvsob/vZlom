@@ -20,7 +20,7 @@ class PortfolioTests(unittest.TestCase):
                            "Найдите НОД.\n**Ввод**\n```\n12\n14\n```\n**Вывод**\n```\n2\n```\n")
                 z.writestr("2/2-correct.py", "import math\nprint(math.gcd(int(input()),int(input())))")
                 z.writestr("2/2-1.py", "print(min(int(input()),int(input())))")
-            protocol = dict(ids=["2-1"], target_ids=["2-1"], strategy=generation.PROTOCOL, max_tokens=4096,
+            protocol = dict(ids=["2-1"], target_ids=["2-1"], version=2, strategy=generation.PROTOCOL, max_tokens=4096,
                             model=generation.MODEL, endpoint=generation.ENDPOINT, archive_sha256=common.digest(archive))
             standalone, out = root / "standalone", root / "portfolio"
             single = dict(protocol, policy="search")

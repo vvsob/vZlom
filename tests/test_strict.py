@@ -26,7 +26,7 @@ class StrictTests(unittest.TestCase):
         with TemporaryDirectory() as tmp:
             root, archive = Path(tmp) / "run", Path(tmp) / "contest.zip"
             make_archive(archive)
-            p = dict(ids=["2-1"], target_ids=["2-1"], strategy=generation.PROTOCOL,
+            p = dict(ids=["2-1"], target_ids=["2-1"], version=2, strategy=generation.PROTOCOL,
                      strict_own=True, archive_sha256=common.digest(archive), max_tokens=4096)
             data = "8\n8\n"
             h = sha256(data.encode()).hexdigest()

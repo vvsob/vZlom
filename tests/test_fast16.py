@@ -16,7 +16,7 @@ class Fast16Tests(unittest.TestCase):
             root, archive = Path(tmp) / "run", Path(tmp) / "example.zip"
             make_archive(archive)
             pid = "2-1"
-            protocol = dict(ids=[pid], target_ids=[pid], strategy=generation.PROTOCOL,
+            protocol = dict(ids=[pid], target_ids=[pid], version=2, strategy=generation.PROTOCOL,
                             policy="fast16", max_tokens=4096, archive_sha256=common.digest(archive))
             replies = iter([
                 "first plan", "def make_cases():\n    yield '6\\n6\\n'",
@@ -45,11 +45,26 @@ class Fast16Tests(unittest.TestCase):
             self.assertEqual(common.read(root / "rounds/03/protocol.json")["oracle_budget"]["max_runs"], 384)
             self.assertEqual((root / pid / "input.txt").read_text(), "6\n9\n")
 
+    def test_judge_rejects_runs_without_autonomous_plan_code(self):
+        with TemporaryDirectory() as tmp:
+            archive = Path(tmp) / "example.zip"
+            make_archive(archive)
+            for version, strategy in [(1, "standalone"), (2, "standalone")]:
+                with self.subTest(version=version):
+                    root = Path(tmp) / str(version)
+                    common.write_json(root / "protocol.json", dict(
+                        version=version, strategy=strategy, ids=["2-1"], target_ids=["2-1"],
+                        archive_sha256=common.digest(archive)))
+                    argv = ["countertests", "judge", "--archive", str(archive), "--run-dir", str(root)]
+                    with patch.object(sys, "argv", argv):
+                        self.assertEqual(main(), 1)
+                    self.assertFalse((root / "metrics.json").exists())
+
     def test_limit_and_legacy_offline_replay(self):
         with TemporaryDirectory() as tmp:
             root, archive = Path(tmp) / "old", Path(tmp) / "example.zip"
             make_archive(archive)
-            protocol = dict(ids=["2-1"], target_ids=["2-1"], strategy=generation.PROTOCOL, version=2,
+            protocol = dict(ids=["2-1"], target_ids=["2-1"], version=2, strategy=generation.PROTOCOL,
                             model=generation.MODEL, endpoint=generation.ENDPOINT, max_tokens=4096,
                             archive_sha256=common.digest(archive))
             common.freeze(root / "protocol.json", protocol)

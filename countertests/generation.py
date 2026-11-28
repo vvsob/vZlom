@@ -10,12 +10,11 @@ from urllib.error import HTTPError, URLError
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 from . import coverage, diverse, explore, search, stress
-from .common import freeze, load_inputs, read, write_json
+from .common import PROTOCOL, freeze, load_inputs, read, write_json
 
 
 ENDPOINT = "https://hack-contest.hse-hack-club.ru/v1/chat/completions"
 MODEL = "Qwen/Qwen3-Coder-Next"
-PROTOCOL = "autonomous-plan-code"
 DEFAULT_MAX_TOKENS = 4096
 PLAN_INSTRUCTION = (
     "Given the problem and the submission, develop your own plan for a Python generator that prints "
@@ -31,38 +30,6 @@ INSTRUCTION = (
     "kind attribute. The generator has 64 function calls and 64 underlying program runs in total."
 )
 
-# Kept for replay of the historical archive_cycles study.
-ORACLE = """During generation you can CALL the actual archived programs, already compiled, as predeclared Python functions:
-run_reference(stdin: str) -> str returns the reference stdout; run_submission(stdin: str) -> str returns this submission's stdout.
-agrees(stdin: str) -> bool runs both programs and compares answers with the task's real local checker, including multiple valid answers. Do not define or import these helpers. Do not reimplement either program.
-Write an actual deterministic stress test: construct varied small, legal, complete input strings and call agrees(candidate) in a loop. When it returns False, immediately print that candidate and stop. Use at most 32 candidate pairs (64 program invocations). Cache/skip duplicates and keep a valid fallback. A check may raise OracleError with a .kind field (for example invalid_input, reference_error or budget); skip unusable samples. For a single canonical output you may call both raw functions and compare whitespace-delimited tokens. For constructive outputs use agrees. Your program takes no stdin. Print exactly one whole chosen input; never print oracle outputs or diagnostics."""
-LOOP = """Write Python code for a DIFFERENTIAL TEST LOOP. Output a JSON object with python_lines (array of executable Python source lines).
-Your Python runs in a judge that ALREADY provides three callable functions. Each takes a str containing a complete legal input:
-run_reference(data) -> str executes the author's correct program and returns stdout.
-run_submission(data) -> str executes the submitted program and returns stdout.
-agrees(data) -> bool checks both using the official task semantics. It reuses their cached stdout. It is required if several outputs may be correct.
-The generator must ACTUALLY CALL these functions at runtime. A generator that only prints an input is incomplete. Never define, mock or import the helpers yourself.
-Use this executable shape and replace make_cases() with your own varied small legal inputs. Choose cases with different structures and mathematical relationships. Stay within 32 pairs.
-fallback = None
-for s in make_cases():
-    try:
-        expected = run_reference(s)
-        actual = run_submission(s)
-        different = expected.split() != actual.split() and not agrees(s)
-    except OracleError as err:
-        if err.kind in ("submission_timeout", "submission_memory"):
-            different = True
-        else:
-            continue
-    if different:
-        print(s, end="")
-        break
-    if fallback is None:
-        fallback = s
-else:
-    if fallback is not None:
-        print(fallback, end="")
-Only print a final input. Do not read stdin and do not reimplement either solution. The submitted source and plan help design make_cases()."""
 FORMAT = {"type": "json_schema", "json_schema": {
     "name": "python_generator", "strict": True,
     "schema": {"type": "object", "properties": {"python_lines": {"type": "array", "items": {"type": "string"}}},

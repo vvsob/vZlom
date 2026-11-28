@@ -29,7 +29,7 @@ class SearchPolicyTests(unittest.TestCase):
                 z.writestr("2/2-correct.py", "import math\nprint(math.gcd(int(input()),int(input())))")
                 z.writestr("2/2-1.py", "print(min(int(input()),int(input())))")
             ids = ["2-1"]
-            p = dict(ids=ids, target_ids=ids, policy="search", strategy=generation.PROTOCOL,
+            p = dict(ids=ids, target_ids=ids, policy="search", version=2, strategy=generation.PROTOCOL,
                      max_tokens=4096, archive_sha256=digest(archive))
             def post(req, key):
                 system, user = [m["content"] for m in req["messages"]]
