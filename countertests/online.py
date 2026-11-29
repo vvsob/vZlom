@@ -357,6 +357,10 @@ def run(archive, root, *, ids=None, rounds=16, max_tokens=4096, workers=1, targe
         history_changed = _normalize_results(row["results"]) or history_changed
     if history_changed:
         write_json(history_path, history)
+    for old_progress_path in (root / "rounds").glob("[0-9][0-9]/progress.json"):
+        old_progress = read(old_progress_path)
+        if _normalize_results(old_progress["results"]):
+            write_json(old_progress_path, old_progress)
     successes = {pid for row in history for pid in row["accepted"]}
     last_submit = max((row.get("submitted_at", 0) for row in history), default=0)
     for index in range(len(history) + 1, rounds + 1):

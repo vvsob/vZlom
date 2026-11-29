@@ -64,6 +64,10 @@ class OnlineTests(unittest.TestCase):
                 history[0]["hacked"] = history[0].pop("accepted")
                 history[0]["results"]["1-1"]["status"] = "HACKED"
                 write_json(history_path, history)
+                progress_path = root / "run/rounds/01/progress.json"
+                progress = online.read(progress_path)
+                progress["results"]["1-1"]["status"] = "HACKED"
+                write_json(progress_path, progress)
                 second = online.run(archive, root / "run", rounds=2)
             self.assertEqual(first, second)
             self.assertEqual(first["own"], ["1-1"])
@@ -72,6 +76,7 @@ class OnlineTests(unittest.TestCase):
             self.assertEqual(calls.call_count, 2)
             self.assertEqual(online.read(history_path)[0]["results"]["1-1"]["status"], "AC")
             self.assertEqual(online.read(history_path)[0]["accepted"], ["1-1"])
+            self.assertEqual(online.read(progress_path)["results"]["1-1"]["status"], "AC")
 
     def test_short_round_uploads_one_batch(self):
         with TemporaryDirectory() as scratch:
