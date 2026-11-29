@@ -29,6 +29,12 @@ BATCH_INTERVAL = 300
 GENERATOR_SECONDS = 20
 GENERATOR_MEMORY_KIB = 512 * 1024
 STATUS_NAMES = {"HACKED": "AC", "NOT_HACKED": "WA"}
+CODE_FORMAT = {"type": "json_schema", "json_schema": {
+    "name": "python_generator", "strict": True,
+    "schema": {"type": "object", "properties": {
+        "python_lines": {"type": "array", "items": {"type": "string"}},
+    }, "required": ["python_lines"], "additionalProperties": False},
+}}
 GENERATOR_PLAN_SUFFIX = (
     " Plan a Python 3 program that prints the complete input when run once with no stdin. "
     "The program must construct large cases algorithmically. It has no reference or "
@@ -79,7 +85,10 @@ CODE_SYSTEM = (
     "python_lines, an array of Python source lines with indentation. The script has no stdin "
     "and must print exactly one complete legal input file. Construct large arrays with loops "
     "or joins; never list thousands of values in your response. Match every declared count "
-    "and global bound, and keep stdout under 15 MiB. The generator has no reference or "
+    "and global bound, and keep stdout under 15 MiB. Write NEW Python code, not the submitted "
+    "C++/Python program. Never copy #include, using namespace, C++ braces, or solve the task. "
+    "Example format: {\"python_lines\":[\"n = 5\",\"print(1)\",\"print(n)\",\"print(*range(n))\"]}. "
+    "The generator has no reference or "
     "submission oracle and must not access the network or files. Do not print explanations."
 )
 TIME_CODE_SYSTEM = CODE_SYSTEM + " Implement the time-limit stress plan at its intended legal scale."
@@ -134,11 +143,20 @@ def request_json(path, token, *, body=None, headers=None, retries=3, timeout=45)
             raise RuntimeError(f"Platform connection failed: {type(exc).__name__}") from None
 
 
-def _model(messages, max_tokens, token):
-    result = request_json("/v1/chat/completions", token, body={
+def _model(messages, max_tokens, token, response_format=None):
+    body = {
         "model": MODEL, "temperature": 0.6, "max_tokens": max_tokens,
         "messages": messages,
-    }, timeout=240)
+    }
+    if response_format:
+        body["response_format"] = response_format
+    try:
+        result = request_json("/v1/chat/completions", token, body=body, timeout=240)
+    except RuntimeError as exc:
+        if not response_format or not any(term in str(exc).lower() for term in ("response_format", "json_schema")):
+            raise
+        fallback_body = {key: value for key, value in body.items() if key != "response_format"}
+        result = request_json("/v1/chat/completions", token, body=fallback_body, timeout=240)
     try:
         choice = result["choices"][0]
         content = choice["message"]["content"]
@@ -149,10 +167,12 @@ def _model(messages, max_tokens, token):
     return dict(content=content, finish_reason=choice.get("finish_reason"), usage=result.get("usage"))
 
 
-def _stage(folder, name, messages, max_tokens, token):
+def _stage(folder, name, messages, max_tokens, token, response_format=None):
     stage = folder / name
     stage.mkdir(parents=True, exist_ok=True)
     payload = {"model": MODEL, "temperature": 0.6, "max_tokens": max_tokens, "messages": messages}
+    if response_format:
+        payload["response_format"] = response_format
     request = stage / "request.json"
     if request.exists():
         payload = read(request)
@@ -160,7 +180,12 @@ def _stage(folder, name, messages, max_tokens, token):
         freeze(request, payload)
     response = stage / "response.json"
     if not response.is_file():
-        write_json(response, _model(payload["messages"], payload["max_tokens"], token))
+        if "response_format" in payload:
+            result = _model(payload["messages"], payload["max_tokens"], token,
+                            response_format=payload["response_format"])
+        else:
+            result = _model(payload["messages"], payload["max_tokens"], token)
+        write_json(response, result)
     return read(response)
 
 
@@ -172,7 +197,7 @@ def _parse_generator(content):
         except (ValueError, RecursionError):
             source = candidate
         else:
-            lines = parsed.get("python_lines") if isinstance(parsed, dict) else None
+            lines = parsed.get("python_lines") if isinstance(parsed, dict) else parsed
             if not isinstance(lines, list) or not lines or not all(isinstance(line, str) for line in lines):
                 continue
             source = "\n".join(lines)
@@ -278,7 +303,7 @@ def _candidate(pid, item, folder, max_tokens, token, previous, mode="general"):
         {"role": "system", "content": plan_system + GENERATOR_PLAN_SUFFIX},
         {"role": "user", "content": user + feedback},
     ], max_tokens, token)["content"]
-    code_stage = "code" if mode == "general" else "code_" + mode
+    code_stage = "code_v2" if mode == "general" else "code_v2_" + mode
     code_user = user + feedback + "\n\nYour generator plan\n" + plan
     data = ""
     reason = "no valid generator code"
@@ -288,7 +313,7 @@ def _candidate(pid, item, folder, max_tokens, token, previous, mode="general"):
         result = _stage(folder, stage_name, [
             {"role": "system", "content": system},
             {"role": "user", "content": code_user},
-        ], max_tokens, token)
+        ], max_tokens, token, response_format=CODE_FORMAT)
         source = _parse_generator(result["content"]) if result.get("finish_reason") != "length" else ""
         if not source:
             reason = "model returned truncated or invalid Python source"

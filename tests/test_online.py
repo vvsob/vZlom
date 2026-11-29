@@ -22,6 +22,17 @@ class OnlineTests(unittest.TestCase):
             online._model([{"role": "user", "content": "test"}], 4096, "test-token")
         self.assertEqual(request.call_args.kwargs["timeout"], 240)
 
+    def test_schema_request_falls_back_if_endpoint_rejects_it(self):
+        reply = {"choices": [{"message": {"content": GENERATOR_JSON}, "finish_reason": "stop"}]}
+        with patch.object(online, "request_json", side_effect=[
+            RuntimeError("Platform HTTP 400: unsupported response_format"), reply,
+        ]) as request:
+            online._model([{"role": "user", "content": "test"}], 4096, "test-token",
+                          response_format=online.CODE_FORMAT)
+        self.assertEqual(request.call_count, 2)
+        self.assertIn("response_format", request.call_args_list[0].kwargs["body"])
+        self.assertNotIn("response_format", request.call_args_list[1].kwargs["body"])
+
     def test_cli_resumes_after_transient_platform_timeout(self):
         with TemporaryDirectory() as scratch:
             root = Path(scratch)
@@ -62,10 +73,11 @@ class OnlineTests(unittest.TestCase):
                 source.writestr("1/1-1.py", "print(0)")
             uploads = []
 
-            def model(messages, max_tokens, token):
+            def model(messages, max_tokens, token, response_format=None):
                 self.assertEqual(token, "test-token")
                 if messages[0]["content"] == online.PLAN_SYSTEM + online.GENERATOR_PLAN_SUFFIX:
                     return {"content": "Use the smallest legal input", "finish_reason": "stop"}
+                self.assertEqual(response_format, online.CODE_FORMAT)
                 return {"content": GENERATOR_JSON, "finish_reason": "stop"}
 
             def platform(path, token, *, body=None, headers=None, retries=3):
@@ -117,7 +129,7 @@ class OnlineTests(unittest.TestCase):
                 source.writestr("1/1-2.py", "print(0)")
             events = []
 
-            def model(messages, max_tokens, token):
+            def model(messages, max_tokens, token, response_format=None):
                 if messages[0]["content"] == online.PLAN_SYSTEM + online.GENERATOR_PLAN_SUFFIX:
                     events.append("plan")
                     return {"content": "Try 1", "finish_reason": "stop"}
@@ -157,7 +169,7 @@ class OnlineTests(unittest.TestCase):
             plans = []
             uploads = []
 
-            def model(messages, max_tokens, token):
+            def model(messages, max_tokens, token, response_format=None):
                 system = messages[0]["content"]
                 if system.endswith(online.GENERATOR_PLAN_SUFFIX):
                     plans.append(system.removesuffix(online.GENERATOR_PLAN_SUFFIX))
@@ -208,7 +220,7 @@ class OnlineTests(unittest.TestCase):
             release_second_plan = Event()
             plans = 0
 
-            def model(messages, max_tokens, token):
+            def model(messages, max_tokens, token, response_format=None):
                 nonlocal plans
                 if messages[0]["content"] == online.PLAN_SYSTEM + online.GENERATOR_PLAN_SUFFIX:
                     plans += 1
@@ -249,6 +261,7 @@ class OnlineTests(unittest.TestCase):
         self.assertFalse(online._valid_input(""))
         self.assertFalse(online._valid_input("x\x00y"))
         self.assertEqual(online._parse_generator(GENERATOR_JSON), "print('1')\n")
+        self.assertEqual(online._parse_generator('["print(3)"]'), "print(3)\n")
         self.assertEqual(online._parse_generator("```python\nprint(2)\n```"), "print(2)\n")
         self.assertEqual(online._parse_generator("not Python or JSON"), "")
         with TemporaryDirectory() as scratch:
