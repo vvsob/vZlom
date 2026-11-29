@@ -6,6 +6,23 @@ class UnsupportedCheck(Exception):
     """The input is outside the checker’s supported domain."""
 
 
+class OutputTokens:
+    """Local output comparison when the contest platform owns the task checks."""
+
+    @staticmethod
+    def validate(task, data):
+        if not data.strip() or "\x00" in data:
+            raise ValueError("invalid_input")
+
+    @staticmethod
+    def normalize(task, context, output):
+        return output.split()
+
+    @staticmethod
+    def matches(task, context, output, expected):
+        return output.split() == expected
+
+
 def require(condition):
     if not condition:
         raise ValueError("input or output violates the task constraints")

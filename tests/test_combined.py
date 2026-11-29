@@ -28,6 +28,46 @@ class CombinedTests(unittest.TestCase):
             cli.parser().parse_args(["run", "--archive", str(self.archive), "--run-dir",
                                      str(self.root), "--policy", "online"])
 
+    def test_new_task_uses_sandbox_oracles_and_platform_without_builtin_checker(self):
+        with ZipFile(self.archive, "w") as archive:
+            archive.writestr("11/statement.md", "Лимиты соревнования: 2 секунды CPU, 256 МиБ\n\n"
+                             "# New task\nRead a word and print its length.")
+            archive.writestr("11/11-correct.py", "print(len(input()))")
+            archive.writestr("11/11-1.py", "print('  4  ')")
+        self.args.rounds = 1
+        uploads = []
+
+        def model(req, key):
+            prompt = req["messages"][-1]["content"]
+            content = "Test a three-letter word."
+            if "Your own plan" in prompt:
+                content = ("def candidate():\n"
+                           "    assert run_reference('abc\\n').strip() == '3'\n"
+                           "    assert run_submission('abc\\n').strip() == '4'\n"
+                           "    assert agrees('abcd\\n')\n"
+                           "    assert not agrees('abc\\n')\n"
+                           "    return 'abc\\n'\n"
+                           "def make_cases(): yield candidate()\n"
+                           "def size_bounds(): return (1, 1)\n"
+                           "def make_case(n): return candidate()")
+            return {"choices": [{"message": {"content": content}}]}
+
+        def platform(path, token, *, body=None, **kwargs):
+            if body is not None:
+                from io import BytesIO
+                with ZipFile(BytesIO(body)) as bundle:
+                    uploads.append(bundle.read("11-1.in"))
+                return {"submission_id": "new-task"}
+            return {"state": "DONE", "results": {"11-1": "HACKED"}}
+
+        with patch.object(online, "credential", return_value="test"), \
+             patch.object(online, "request_json", side_effect=platform), \
+             patch.object(generation, "_credential", return_value="test"), \
+             patch.object(generation, "_post", side_effect=model):
+            cli.execute(self.args)
+        self.assertEqual(uploads, [b"abc\n"])
+        self.assertEqual(common.read(self.root / "metrics.json")["own"], ["11-1"])
+
     def test_resource_stops_coverage_and_survives_resume(self):
         self.exercise_race("resource12")
 

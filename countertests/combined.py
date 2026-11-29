@@ -9,7 +9,7 @@ from threading import Event
 from time import monotonic
 from zipfile import ZipFile
 
-from . import adaptive, common, families, generation, judge, online, platform_batches, rounds
+from . import adaptive, checks, common, families, generation, judge, online, platform_batches, rounds
 from .oracle_sandbox import OracleError, run_with_oracles
 from .oracles import ProgramPair
 
@@ -65,6 +65,7 @@ class Attempt:
 def run_branch(archive, branch, protocol, items, limit, check_stop):
     pid, = protocol["ids"]
     policy = protocol["policy"]
+    compare_output_tokens = protocol.get("compare_output_tokens", False)
     previous_by_lane = {}
     with TemporaryDirectory(prefix="countertests-oracles-") as scratch:
         scratch = Path(scratch)
@@ -100,14 +101,15 @@ def run_branch(archive, branch, protocol, items, limit, check_stop):
                 common.freeze(context_file, contexts)
             generation.generate(archive, folder, [pid], protocol["max_tokens"], workers=1, retries=contexts,
                                 items=items, verbatim_tail=policy == "coverage16" and index >= 7,
-                                check_stop=check_stop)
+                                check_stop=check_stop, compare_output_tokens=compare_output_tokens)
             check_stop()
             if (origin / "candidate.json").exists():
                 row = common.read(origin / "candidate.json")
             else:
                 if task is None:
                     with ZipFile(archive) as z:
-                        task = judge.prepare_task(z, int(pid.split("-")[0]), [pid], scratch / "bin", own_only=True)
+                        task = judge.prepare_task(z, int(pid.split("-")[0]), [pid], scratch / "bin", own_only=True,
+                                                  checker=checks.OutputTokens if compare_output_tokens else None)
                     task.normal_outputs_only = policy == "coverage16"
                 row = build_candidate(origin, task, config, scratch / "generator")
             previous_by_lane[lane] = folder
@@ -129,11 +131,13 @@ def run(archive, root, *, ids, rounds_per_policy, max_tokens, workers, target, p
         raise ValueError("Цель выходит за пределы выбранных посылок")
     base = dict(archive_sha256=common.digest(archive), model=generation.MODEL,
                 endpoint=generation.ENDPOINT, max_tokens=max_tokens)
+    protocol_path = root / "protocol.json"
+    version = common.read(protocol_path)["version"] if protocol_path.is_file() else 2
     baseline_path = root / "platform" / "progress-at-start.json"
-    if not (root / "protocol.json").exists() and not baseline_path.exists():
+    if not protocol_path.exists() and not baseline_path.exists():
         common.freeze(baseline_path, platform_batches.team_progress())
     baseline = common.read(baseline_path)["results"] if baseline_path.is_file() else None
-    common.freeze(root / "protocol.json", dict(base, version=1, policy="combined" if policies == POLICIES else "resource12", ids=ids, target=target,
+    common.freeze(protocol_path, dict(base, version=version, policy="combined" if policies == POLICIES else "resource12", ids=ids, target=target,
                 judge="platform", rounds_per_policy=rounds_per_policy, policies=list(policies), math_portfolio="coverage16" in policies))
     confirmed = root / "confirmed"
     confirmed.mkdir(exist_ok=True)
@@ -214,6 +218,8 @@ def run(archive, root, *, ids, rounds_per_policy, max_tokens, workers, target, p
         branch = root / policy / pid
         protocol = dict(base, version=2, strategy=common.PROTOCOL, ids=[pid], target_ids=[pid],
                         policy=policy, retry_diagnostics=True, judge="platform")
+        if version == 2:
+            protocol["compare_output_tokens"] = True
         if policy == "coverage16":
             protocol.update(math_portfolio=True, batch_inputs_from_round=2, stdin_plan=True,
                             latest_attempt_feedback=True, normal_outputs_only=True)

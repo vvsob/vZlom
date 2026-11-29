@@ -220,7 +220,7 @@ def _generate_one(directory, payload, key, stop, text_mode, code_mode=None, verb
 
 
 def generate(archive: Path, run_dir: Path, ids: list[str], max_tokens: int = DEFAULT_MAX_TOKENS, workers: int = 4,
-             retries=None, completion_cache=None, items=None, verbatim_tail=False, check_stop=None):
+             retries=None, completion_cache=None, items=None, verbatim_tail=False, check_stop=None, compare_output_tokens=False):
     """Request one independently written generator per submission."""
     if max_tokens < 1 or workers < 1:
         raise ValueError("Token and worker limits must be positive")
@@ -242,6 +242,14 @@ def generate(archive: Path, run_dir: Path, ids: list[str], max_tokens: int = DEF
             if stage == "code" and retry and "search_round" in retry:
                 mode = retry.get("mode") or search.mode_at(retry["search_round"])
             payload = _payload(*items[pid], max_tokens, plan, retry)
+            if compare_output_tokens:
+                payload["messages"][0]["content"] += (
+                    " The contest platform validates task constraints and judges the final input. "
+                    "Local input checks cover only basic text format and size. When both programs "
+                    "return stdout, agrees compares whitespace-separated tokens. For tasks with "
+                    "multiple valid answers or tolerance rules, use the statement and raw oracle "
+                    "outputs to distinguish a genuine error from an allowed difference."
+                )
             if retry and "platform_status" in retry:
                 payload["messages"][-1]["content"] += (
                     "\n\nContest platform verdict on your previous input for this submission "

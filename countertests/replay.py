@@ -4,7 +4,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from zipfile import ZipFile
 
-from . import common, judge, sandbox
+from . import checks, common, judge, sandbox
 
 
 def validation_history(branch, pid):
@@ -64,9 +64,11 @@ def run(archive, source, root, ids, repeats):
                   for pid in ids}
     common.write_json(root / "validation.json", validation)
     summary = {}
+    checker = checks.OutputTokens if protocol.get("version") == 2 else None
     with ZipFile(archive) as z, TemporaryDirectory(prefix="countertests-replay-") as cache:
         for pid, cases in inputs.items():
-            task = judge.prepare_task(z, int(pid.split("-")[0]), [pid], Path(cache), own_only=True)
+            task = judge.prepare_task(z, int(pid.split("-")[0]), [pid], Path(cache), own_only=True,
+                                      checker=checker)
             summary[pid] = {"distinct_inputs": len(cases), "measurements": 0, "invalid_inputs": 0}
             for digest, paths in cases.items():
                 output = root / pid / (digest + ".json")

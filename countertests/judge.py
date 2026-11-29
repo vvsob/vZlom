@@ -48,9 +48,9 @@ def error_detail(exc):
     return str(exc)[:650]
 
 
-def prepare_task(archive, number, origins, cache, *, own_only=False):
+def prepare_task(archive, number, origins, cache, *, own_only=False, checker=None):
     """Compile the programs and select the checker used by generator oracles."""
-    if number not in range(1, 11):
+    if checker is None and number not in range(1, 11):
         raise checks.UnsupportedCheck(f"no checker for task {number}")
     entries = {}
     for name in archive.namelist():
@@ -74,9 +74,9 @@ def prepare_task(archive, number, origins, cache, *, own_only=False):
         name = entries[pid]
         return sandbox.prepare(archive.read(name).decode(), LANGUAGES[Path(name).suffix], cache)
 
-    task = Task(number, float(limits[1].replace(",", ".")), int(limits[2]), prepare(reference_id), {})
-    if problems1_checks.TITLES.get(number) in statement.splitlines():
-        task.checker = problems1_checks
+    if checker is None:
+        checker = problems1_checks if problems1_checks.TITLES.get(number) in statement.splitlines() else checks
+    task = Task(number, float(limits[1].replace(",", ".")), int(limits[2]), prepare(reference_id), {}, checker)
     for pid in entries:
         if pid == reference_id or (own_only and pid not in origins):
             continue
