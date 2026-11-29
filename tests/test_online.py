@@ -14,6 +14,12 @@ from countertests.common import write_json
 
 
 class OnlineTests(unittest.TestCase):
+    def test_model_has_long_generation_timeout(self):
+        reply = {"choices": [{"message": {"content": "plan"}, "finish_reason": "stop"}]}
+        with patch.object(online, "request_json", return_value=reply) as request:
+            online._model([{"role": "user", "content": "test"}], 4096, "test-token")
+        self.assertEqual(request.call_args.kwargs["timeout"], 240)
+
     def test_cli_resumes_after_transient_platform_timeout(self):
         with TemporaryDirectory() as scratch:
             root = Path(scratch)
@@ -134,7 +140,7 @@ class OnlineTests(unittest.TestCase):
             self.assertEqual(online.read(root / "run/rounds/01/progress.json")["results"]["1-2"]["status"],
                              "WA")
 
-    def test_dedicated_time_and_memory_rounds(self):
+    def test_dedicated_time_memory_and_runtime_rounds(self):
         with TemporaryDirectory() as scratch:
             root = Path(scratch)
             archive = root / "problems.zip"
@@ -146,7 +152,8 @@ class OnlineTests(unittest.TestCase):
 
             def model(messages, max_tokens, token):
                 system = messages[0]["content"]
-                if system in (online.PLAN_SYSTEM, online.TIME_PLAN_SYSTEM, online.MEMORY_PLAN_SYSTEM):
+                if system in (online.PLAN_SYSTEM, online.TIME_PLAN_SYSTEM,
+                              online.MEMORY_PLAN_SYSTEM, online.RUNTIME_PLAN_SYSTEM):
                     plans.append(system)
                     return {"content": "Stress the program", "finish_reason": "stop"}
                 return {"content": '{"input":"1\\n"}', "finish_reason": "stop"}
@@ -157,7 +164,7 @@ class OnlineTests(unittest.TestCase):
                     return {"submission_id": str(len(uploads))}
                 number = int(path.rsplit("/", 1)[-1])
                 return {"state": "DONE", "results": {
-                    "1-1": "HACKED" if number == 3 else ["NOT_HACKED"],
+                    "1-1": "HACKED" if number == 4 else ["NOT_HACKED"],
                 }}
 
             with patch.object(online, "credential", return_value="test-token"), patch.object(
@@ -165,11 +172,11 @@ class OnlineTests(unittest.TestCase):
             ), patch.object(online, "request_json", side_effect=platform), patch.object(
                 online, "COOLDOWN", 0
             ):
-                result = online.run(archive, root / "run", rounds=3)
+                result = online.run(archive, root / "run", rounds=4)
             self.assertEqual(result["own"], ["1-1"])
             self.assertEqual(plans, [online.PLAN_SYSTEM, online.TIME_PLAN_SYSTEM,
-                                     online.MEMORY_PLAN_SYSTEM])
-            self.assertEqual(len(uploads), 3)
+                                     online.MEMORY_PLAN_SYSTEM, online.RUNTIME_PLAN_SYSTEM])
+            self.assertEqual(len(uploads), 4)
             self.assertEqual(online.read(root / "run/rounds.json")[-1]["results"]["1-1"]["status"], "AC")
 
     def test_platform_status_names_are_translated(self):

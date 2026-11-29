@@ -51,6 +51,17 @@ MEMORY_PLAN_SYSTEM = (
     "limit. If ML seems unlikely, still give the strongest legal memory stress case. "
     "You cannot run the program or use a local judge."
 )
+RUNTIME_PLAN_SYSTEM = (
+    "This attempt targets RE: a runtime error or crash, using static inspection only. "
+    "Do not run the submitted program or a local judge. Read the statement and source "
+    "line by line. Check input parsing, empty and boundary cases, array and string "
+    "indices, pointer dereferences, integer division by zero, failed conversions, "
+    "missing map keys, iterator invalidation, recursion depth and stack use, and "
+    "unchecked assumptions in library calls. Identify one concrete reachable failure "
+    "path and construct a legal input that triggers it. Trace the relevant variables "
+    "up to the failing operation. If no crash is plausible, choose the most suspicious "
+    "reachable boundary path and explain the uncertainty."
+)
 INPUT_SYSTEM = (
     "Return exactly one COMPLETE legal stdin file that is likely to fail the submitted program. "
     "Return only JSON with either a string property input or a chunks array. "
@@ -64,6 +75,7 @@ INPUT_SYSTEM = (
 )
 TIME_INPUT_SYSTEM = INPUT_SYSTEM + " This attempt must implement the time stress plan, not a small correctness example."
 MEMORY_INPUT_SYSTEM = INPUT_SYSTEM + " This attempt must implement the memory stress plan, not a small correctness example."
+RUNTIME_INPUT_SYSTEM = INPUT_SYSTEM + " This attempt must implement the statically identified runtime failure path."
 
 
 def credential():
@@ -87,7 +99,7 @@ def _opener():
     return build_opener(HTTPSHandler(context=ssl.create_default_context(cafile=cafile)))
 
 
-def request_json(path, token, *, body=None, headers=None, retries=3):
+def request_json(path, token, *, body=None, headers=None, retries=3, timeout=45):
     url = SERVER + path
     if body is not None:
         body = body if isinstance(body, bytes) else json.dumps(body).encode()
@@ -97,7 +109,7 @@ def request_json(path, token, *, body=None, headers=None, retries=3):
     for attempt in range(retries):
         request = Request(url, data=body, headers=request_headers)
         try:
-            with _opener().open(request, timeout=45) as response:
+            with _opener().open(request, timeout=timeout) as response:
                 return json.load(response)
         except HTTPError as exc:
             detail = exc.read(2048).decode(errors="replace")
@@ -117,7 +129,7 @@ def _model(messages, max_tokens, token):
     result = request_json("/v1/chat/completions", token, body={
         "model": MODEL, "temperature": 0.6, "max_tokens": max_tokens,
         "messages": messages,
-    })
+    }, timeout=240)
     try:
         choice = result["choices"][0]
         content = choice["message"]["content"]
@@ -200,9 +212,9 @@ def _candidate(pid, item, folder, max_tokens, token, previous, mode="general"):
             feedback += "\nFirst correct the input format and all constraints."
         feedback += "\nChoose a meaningfully different hypothesis or input."
     plan_system = {"general": PLAN_SYSTEM, "time": TIME_PLAN_SYSTEM,
-                   "memory": MEMORY_PLAN_SYSTEM}[mode]
+                   "memory": MEMORY_PLAN_SYSTEM, "runtime": RUNTIME_PLAN_SYSTEM}[mode]
     input_system = {"general": INPUT_SYSTEM, "time": TIME_INPUT_SYSTEM,
-                    "memory": MEMORY_INPUT_SYSTEM}[mode]
+                    "memory": MEMORY_INPUT_SYSTEM, "runtime": RUNTIME_INPUT_SYSTEM}[mode]
     plan = _stage(folder, "plan" if mode == "general" else "plan_" + mode, [
         {"role": "system", "content": plan_system},
         {"role": "user", "content": user + feedback},
@@ -396,7 +408,7 @@ def run(archive, root, *, ids=None, rounds=16, max_tokens=4096, workers=1, targe
                 candidate_dir = folder / pid
                 prior = next((row["results"][pid] for row in reversed(history)
                               if pid in row["results"]), None)
-                mode = ("general", "time", "memory")[(index - 1) % 3]
+                mode = ("general", "time", "memory", "runtime")[(index - 1) % 4]
                 future = executor.submit(_candidate, pid, items[pid], candidate_dir,
                                          max_tokens, token, prior, mode)
                 try:
