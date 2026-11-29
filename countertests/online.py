@@ -52,45 +52,42 @@ PLAN_SYSTEM = (
     "You cannot run either program or ask a local judge."
 )
 TIME_PLAN_SYSTEM = (
-    "Design a LEGAL input that stresses the submitted program's RUNNING TIME. "
-    "Do not solve the problem, seek a wrong answer, or rewrite the submitted algorithm. "
-    "A previous test marked WA means that test did NOT break the submission; it is NOT "
-    "a wrong-answer verdict for the submission. Ignore correctness hypotheses in this round. "
-    "Read the CPU limit and every bound on the number of test cases, per-case size, total size, "
-    "and values. Inspect the actual source, not the intended algorithm. Return at most 180 words "
-    "in five labeled lines: HOT_PATH (exact loops/functions and repeated work); BLOCKERS "
-    "(early exits/pruning and why your values avoid them); INPUT (legal sizes, ordering and "
-    "values, with all counts consistent); COST (a numerical lower-bound work estimate at that "
-    "size versus the CPU limit); GENERATOR (short Python construction, not literal data). "
-    "Use the largest useful legal scale. If the cost is not plausibly too high, state "
-    "NO_CREDIBLE_TL and still choose the strongest different legal stress family. "
-    "Do not run the submitted program or a local judge."
+    "Plan one Python stdout generator for a TIME-STRESS experiment. Inspect the submitted "
+    "source, including every early return and pruning condition. Do not predict a platform "
+    "verdict or CPU seconds. Do not infer quadratic work merely from recursion or a large n. "
+    "Give ONE concrete candidate, not the problem definition, sample, or a range of sizes. "
+    "Use the largest legal n unless you can show that a smaller n already causes more than "
+    "one hundred million elementary C++ operations. "
+    "Return four short labeled lines: HOT_PATH (actual repeated statement); CASE (exact t, "
+    "n, Python expression for a[i], and calculated numeric min/max for THAT expression); "
+    "TRACE (state before and after the first FULL expensive loop, then the next call's "
+    "pruning decision; if needed give an invariant for later calls); WORK (number of "
+    "executions justified by that trace and a generator construction). "
+    "If you cannot show the expensive path survives pruning, begin NO_TL_HYPOTHESIS and "
+    "explain which branch blocks it. Do not solve correctness or copy the submitted program."
 )
 TIME_ARITHMETIC_SYSTEM = (
-    "Audit ONLY numeric legality of the proposed input. Ignore the proposal's claim "
-    "that its values are legal. Read the statement's bounds. For every arithmetic "
-    "sequence, independently calculate its first and last values using start + "
-    "step*(count-1); compare both endpoints with the allowed value range. Check per-case "
-    "size, total size across cases, test count and serialized-size limit. If there is "
-    "no arithmetic sequence, check the proposed literals and counts. Begin with "
-    "VALID or INVALID, show the actual numeric calculations, and give a legal correction "
-    "for each violation. Do not discuss runtime or solve the problem."
+    "Check ONLY the proposed input's numeric legality against the statement. Reply in at "
+    "most 70 words, starting exactly VALID or INVALID. Use the concrete generator expression "
+    "for a[i], NOT the problem's objective formula or illustrative samples. Calculate the "
+    "minimum and maximum array values numerically, plus t, per-case n, and total n; "
+    "check each bound. For an "
+    "arithmetic progression use start + step*(count-1), not the start alone. If the formula "
+    "or any bound is unclear, reply INVALID. Do not discuss algorithm speed or correctness."
 )
 TIME_REVIEW_SYSTEM = (
-    "Act as a skeptical reviewer of a PROPOSED time-stress input. The proposal may be "
-    "wrong. Inspect the statement and actual submitted source independently. Use the "
-    "separate numeric audit: if it found an invalid value or count, the revised plan MUST "
-    "fix it before discussing speed. Trace the initial "
-    "answer and the first expensive iterations on the proposed pattern, including all "
-    "early exits, pruning and tie rules. If you cannot justify that the hot path survives "
-    "pruning beyond the first iteration, mark that claim uncertain. Derive a realistic lower "
-    "bound on repeated work; do not infer quadratic time from recursion alone. Compare "
-    "the operation estimate with your assumed throughput and CPU limit consistently: "
-    "if the estimate is below that budget, do not claim TL. Correct any invalid or ineffective "
-    "construction. Return only a revised plan of at most 180 words in five labeled lines: "
-    "HOT_PATH, BLOCKERS, INPUT, COST, GENERATOR. If no legal pattern plausibly exceeds "
-    "the CPU limit, say NO_CREDIBLE_TL and give the strongest legal stress input without "
-    "claiming a time failure. Do not solve the problem or output a test file."
+    "Review the time-stress proposal skeptically against the actual source. Start the first "
+    "line with exactly APPROVE_TL or NO_TL_HYPOTHESIS. APPROVE_TL is allowed only when the "
+    "numeric audit starts VALID and the proposal demonstrates a legal input, two concrete "
+    "branch traces, and a justified repeated-work lower bound large enough to threaten the "
+    "stated CPU limit. Check how the answer or other pruning state changes after the first "
+    "iteration. A loop over n with 18-bit work is not by itself a TL argument. If the audit "
+    "is invalid or incomplete, pruning may stop the work, or the cost is uncertain, choose "
+    "NO_TL_HYPOTHESIS and say why. Never repair an invalid plan by silently changing its "
+    "formula. If your own estimate says the work is below the CPU budget, your first line "
+    "MUST be NO_TL_HYPOTHESIS; never approve and then explain why it is fast. Reject a tiny "
+    "test unless its exact work count alone threatens the limit. At most 100 words. Do not "
+    "generate input or solve correctness."
 )
 MEMORY_PLAN_SYSTEM = (
     "This attempt targets ML: exceeding the stated memory limit. Do not pursue "
@@ -124,7 +121,7 @@ CODE_SYSTEM = (
     "submission oracle and must not access the network or files. Do not print explanations."
 )
 TIME_CODE_SYSTEM = (
-    CODE_SYSTEM + " Implement the time-limit stress plan at its intended legal scale. "
+    CODE_SYSTEM + " Implement only the approved time-limit stress plan at its intended legal scale. "
     "Generate the complete workload that reaches the identified hot path and avoids its "
     "early exits; a tiny example is not a time stress test. Print only the input, with every "
     "header, array length and total count matching the generated data. Before printing, "
@@ -345,22 +342,34 @@ def _candidate(pid, item, folder, max_tokens, token, previous, mode="general"):
                    "memory": MEMORY_PLAN_SYSTEM, "runtime": RUNTIME_PLAN_SYSTEM}[mode]
     code_system = {"general": CODE_SYSTEM, "time": TIME_CODE_SYSTEM,
                    "memory": MEMORY_CODE_SYSTEM, "runtime": RUNTIME_CODE_SYSTEM}[mode]
-    plan_stage = "plan_time_v2" if mode == "time" else ("plan" if mode == "general" else "plan_" + mode)
+    plan_stage = "plan_time_v3" if mode == "time" else ("plan" if mode == "general" else "plan_" + mode)
     plan = _stage(folder, plan_stage, [
         {"role": "system", "content": plan_system + GENERATOR_PLAN_SUFFIX},
         {"role": "user", "content": user + feedback},
     ], min(max_tokens, 1024) if mode == "time" else max_tokens, token)["content"]
     if mode == "time":
-        arithmetic = _stage(folder, "plan_time_arithmetic_v1", [
+        arithmetic_result = _stage(folder, "plan_time_arithmetic_v2", [
             {"role": "system", "content": TIME_ARITHMETIC_SYSTEM},
             {"role": "user", "content": "Problem statement\n" + statement +
              "\n\nProposed time-stress plan\n" + plan},
-        ], min(max_tokens, 512), token)["content"]
-        plan = _stage(folder, "plan_time_review_v1", [
+        ], min(max_tokens, 256), token)
+        review_result = _stage(folder, "plan_time_review_v2", [
             {"role": "system", "content": TIME_REVIEW_SYSTEM},
             {"role": "user", "content": user + "\n\nProposed time-stress plan\n" + plan +
-             "\n\nIndependent numeric audit\n" + arithmetic},
-        ], min(max_tokens, 1024), token)["content"]
+             "\n\nIndependent numeric audit\n" + arithmetic_result["content"]},
+        ], min(max_tokens, 512), token)
+        review = review_result["content"].strip()
+        approved = ("NO_TL_HYPOTHESIS" not in plan and
+                    arithmetic_result.get("finish_reason") != "length" and
+                    arithmetic_result["content"].startswith("VALID") and
+                    review_result.get("finish_reason") != "length" and
+                    review.splitlines()[0].strip() == "APPROVE_TL")
+        if not approved:
+            write_json(folder / "candidate.json", {
+                "status": "no_tl_hypothesis", "mode": mode, "bytes": 0,
+                "detail": review[:500], "sha256": None,
+            })
+            return "no_tl_hypothesis"
     code_stage = ("code_v3_time" if mode == "time" else
                   "code_v2" if mode == "general" else "code_v2_" + mode)
     code_user = user + feedback + "\n\nYour generator plan\n" + plan

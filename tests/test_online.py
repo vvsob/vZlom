@@ -175,7 +175,7 @@ class OnlineTests(unittest.TestCase):
                 if system == online.TIME_ARITHMETIC_SYSTEM:
                     return {"content": "VALID: all bounds checked", "finish_reason": "stop"}
                 if system == online.TIME_REVIEW_SYSTEM:
-                    return {"content": "HOT_PATH: reviewed plan with checked bounds", "finish_reason": "stop"}
+                    return {"content": "APPROVE_TL\nReviewed plan with checked bounds", "finish_reason": "stop"}
                 if system.endswith(online.GENERATOR_PLAN_SUFFIX):
                     plans.append(system.removesuffix(online.GENERATOR_PLAN_SUFFIX))
                     return {"content": "Stress the program", "finish_reason": "stop"}
@@ -203,16 +203,40 @@ class OnlineTests(unittest.TestCase):
                                      online.MEMORY_PLAN_SYSTEM, online.RUNTIME_PLAN_SYSTEM])
             self.assertEqual(len(uploads), 4)
             self.assertEqual(online.read(root / "run/rounds.json")[-1]["results"]["1-1"]["status"], "AC")
-            time_plan = online.read(root / "run/rounds/02/1-1/plan_time_v2/request.json")
+            time_plan = online.read(root / "run/rounds/02/1-1/plan_time_v3/request.json")
             self.assertEqual(time_plan["max_tokens"], 1024)
-            self.assertIn("BLOCKERS", time_plan["messages"][0]["content"])
-            arithmetic = online.read(root / "run/rounds/02/1-1/plan_time_arithmetic_v1/request.json")
-            self.assertEqual(arithmetic["max_tokens"], 512)
-            review = online.read(root / "run/rounds/02/1-1/plan_time_review_v1/request.json")
+            self.assertIn("TRACE", time_plan["messages"][0]["content"])
+            arithmetic = online.read(root / "run/rounds/02/1-1/plan_time_arithmetic_v2/request.json")
+            self.assertEqual(arithmetic["max_tokens"], 256)
+            review = online.read(root / "run/rounds/02/1-1/plan_time_review_v2/request.json")
             self.assertIn("VALID: all bounds checked", review["messages"][1]["content"])
             time_code = online.read(root / "run/rounds/02/1-1/code_v3_time/request.json")
-            self.assertIn("reviewed plan", time_code["messages"][1]["content"])
+            self.assertIn("Stress the program", time_code["messages"][1]["content"])
             self.assertNotIn("n = 5", online.TIME_CODE_SYSTEM)
+
+    def test_time_round_does_not_generate_without_approved_hypothesis(self):
+        with TemporaryDirectory() as scratch:
+            folder = Path(scratch)
+            calls = []
+
+            def model(messages, max_tokens, token, response_format=None):
+                system = messages[0]["content"]
+                calls.append(system)
+                if system == online.TIME_ARITHMETIC_SYSTEM:
+                    return {"content": "VALID: t=1, n=200000, values 0..199999", "finish_reason": "stop"}
+                if system == online.TIME_REVIEW_SYSTEM:
+                    return {"content": "NO_TL_HYPOTHESIS\nThe early return stops the repeated work.",
+                            "finish_reason": "stop"}
+                return {"content": "HOT_PATH: claimed loop\nCASE: t=1, n=200000\nTRACE: unknown\nWORK: unknown",
+                        "finish_reason": "stop"}
+
+            with patch.object(online, "_model", side_effect=model):
+                status = online._candidate("1-1", ("limits", "source"), folder, 4096,
+                                           "test-token", None, "time")
+            self.assertEqual(status, "no_tl_hypothesis")
+            self.assertEqual(len(calls), 3)
+            self.assertFalse((folder / "input.txt").exists())
+            self.assertEqual(online.read(folder / "candidate.json")["status"], status)
 
     def test_platform_status_names_are_translated(self):
         self.assertEqual(online._status("HACKED"), "AC")
@@ -302,7 +326,7 @@ class OnlineTests(unittest.TestCase):
             responses = [
                 {"content": "Use an increasing array", "finish_reason": "stop"},
                 {"content": "VALID: all values within bounds", "finish_reason": "stop"},
-                {"content": "HOT_PATH: reviewed increasing array", "finish_reason": "stop"},
+                {"content": "APPROVE_TL", "finish_reason": "stop"},
                 {"content": '{"python_lines":["print(', "finish_reason": "length"},
                 {"content": json.dumps({"python_lines": ["print(1)", "print(300)",
                                                         "print(*range(1, 301))"]}),
