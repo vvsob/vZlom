@@ -29,7 +29,23 @@ class Program:
     mode: str
 
 
-def _invoke(mode, command, data, cwd, seconds, memory_mb, file_limit, contest_limits=False, *, wall_seconds=None):
+def _service_usage(report):
+    """Read systemd's rounded service accounting, separate from the program's stderr."""
+    usage = {}
+    cpu = re.search(r"^CPU time consumed: (.+)$", report, re.M)
+    if cpu:
+        units = {"min": 60, "s": 1, "ms": .001, "us": .000001, "μs": .000001}
+        parts = re.findall(r"([\d.]+)(min|ms|us|μs|s)", cpu[1])
+        if parts and "".join(n + u for n, u in parts) == cpu[1].replace(" ", ""):
+            usage["cpu_seconds"] = round(sum(float(n) * units[u] for n, u in parts), 6)
+    peak = re.search(r"^Memory peak: ([\d.]+)([BKMG])$", report, re.M)
+    if peak:
+        usage["memory_peak_bytes"] = round(float(peak[1]) * 1024 ** "BKMG".index(peak[2]))
+    return usage
+
+
+def _invoke(mode, command, data, cwd, seconds, memory_mb, file_limit, contest_limits=False, *, wall_seconds=None,
+            usage=None):
     if not math.isfinite(seconds) or seconds <= 0 or memory_mb <= 0:
         raise ValueError("positive finite resource limits required")
     # The compiler starts subprocesses; the service accounts for and reaps its entire tree.
@@ -44,6 +60,7 @@ def _invoke(mode, command, data, cwd, seconds, memory_mb, file_limit, contest_li
         helper_mode = "contest-" + mode if contest_limits else mode
         arguments = [
             "/usr/bin/systemd-run", "--user", "--wait", "--collect",
+            *(["-p", "CPUAccounting=yes", "-p", "MemoryAccounting=yes"] if usage is not None else []),
             "--service-type=exec", "--working-directory=" + str(cwd),
             "-p", "StandardInput=file:" + str(input_file),
             "-p", "StandardOutput=file:" + str(output_file),
@@ -65,6 +82,8 @@ def _invoke(mode, command, data, cwd, seconds, memory_mb, file_limit, contest_li
         except (OSError, subprocess.TimeoutExpired) as exc:
             raise SandboxError("isolation", str(exc)) from exc
         manager_report = result.stderr.decode(errors="replace")
+        if usage is not None:
+            usage.update(_service_usage(manager_report))
         if not error_file.is_file() or not output_file.is_file():
             raise SandboxError("isolation", manager_report[:1000])
         with error_file.open("rb") as errors:
@@ -134,7 +153,7 @@ def prepare(source: str, language: str, folder: Path) -> Program:
 
 
 def run(program: Program, stdin: str, seconds: float, memory_mb: int, *, contest_limits=False,
-        python_site=False, output_limit=_OUTPUT, wall_seconds=None) -> str:
+        python_site=False, output_limit=_OUTPUT, wall_seconds=None, usage=None) -> str:
     with tempfile.TemporaryDirectory(prefix="dev-run-") as directory:
         if program.mode == "python":
             flags = ["-I", "-B"]
@@ -144,4 +163,4 @@ def run(program: Program, stdin: str, seconds: float, memory_mb: int, *, contest
         else:
             command = [program.path]
         return _invoke(program.mode, command, stdin.encode("utf-8"), Path(directory), seconds, memory_mb, output_limit,
-                       contest_limits, wall_seconds=wall_seconds)
+                       contest_limits, wall_seconds=wall_seconds, usage=usage)

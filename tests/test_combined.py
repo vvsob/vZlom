@@ -12,6 +12,9 @@ from test_strict import make_archive
 
 class CombinedTests(unittest.TestCase):
     def setUp(self):
+        progress = patch("countertests.platform_batches.team_progress", return_value={"results": {}})
+        progress.start()
+        self.addCleanup(progress.stop)
         temp = TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name) / "run"

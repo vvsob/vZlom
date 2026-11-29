@@ -34,6 +34,12 @@ def parser():
     status = commands.add_parser("status", help="read a platform submission verdict")
     status.add_argument("submission_id")
     commands.add_parser("progress", help="read team progress from the platform")
+    replay = commands.add_parser("replay", help="измерить CPU и память на ранее отправленных входах")
+    replay.add_argument("--archive", required=True, type=Path)
+    replay.add_argument("--source-run", required=True, type=Path)
+    replay.add_argument("--run-dir", required=True, type=Path)
+    replay.add_argument("--ids", nargs="+")
+    replay.add_argument("--repeats", type=positive, default=2)
     return cli
 
 
@@ -52,6 +58,11 @@ def execute(args):
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             raise ValueError("Another process is already using this run directory") from None
+        if args.command == "replay":
+            from . import replay
+            replay.run(archive, args.source_run, root, args.ids, args.repeats)
+            print(root / "metrics.json")
+            return
         saved = common.read(root / "protocol.json") if (root / "protocol.json").is_file() else {}
         policy = args.policy or saved.get("policy") or ("online" if saved.get("version") in (3, 4) else "combined")
         max_tokens = args.max_tokens or saved.get("max_tokens", 4096)

@@ -9,10 +9,9 @@ from threading import Event
 from time import monotonic
 from zipfile import ZipFile
 
-from . import adaptive, common, families, generation, judge, online, rounds
+from . import adaptive, common, families, generation, judge, online, platform_batches, rounds
 from .oracle_sandbox import OracleError, run_with_oracles
 from .oracles import ProgramPair
-from .platform_batches import PlatformBatches
 
 POLICIES = ("resource12", "coverage16")
 ROUND_LIMIT = 10
@@ -130,6 +129,10 @@ def run(archive, root, *, ids, rounds_per_policy, max_tokens, workers, target, p
         raise ValueError("Цель выходит за пределы выбранных посылок")
     base = dict(archive_sha256=common.digest(archive), model=generation.MODEL,
                 endpoint=generation.ENDPOINT, max_tokens=max_tokens)
+    baseline_path = root / "platform" / "progress-at-start.json"
+    if not (root / "protocol.json").exists() and not baseline_path.exists():
+        common.freeze(baseline_path, platform_batches.team_progress())
+    baseline = common.read(baseline_path)["results"] if baseline_path.is_file() else None
     common.freeze(root / "protocol.json", dict(base, version=1, policy="combined" if policies == POLICIES else "resource12", ids=ids, target=target,
                 judge="platform", rounds_per_policy=rounds_per_policy, policies=list(policies), math_portfolio="coverage16" in policies))
     confirmed = root / "confirmed"
@@ -146,11 +149,13 @@ def run(archive, root, *, ids, rounds_per_policy, max_tokens, workers, target, p
 
     def save_metrics():
         own = [pid for pid in ids if pid in winners]
-        metrics = dict(own=own, total=len(ids), first_confirmed={pid: winners[pid] for pid in own})
+        metrics = dict(own=own, total=len(ids), first_confirmed={pid: winners[pid] for pid in own},
+                       team_confirmed_at_start=(sorted(pid for pid, value in baseline.items()
+                                                       if platform_batches.confirmed(value)) if baseline is not None else None))
         common.write_json(root / "metrics.json", metrics)
         return metrics
 
-    batches = PlatformBatches(root)
+    batches = platform_batches.PlatformBatches(root)
     stopped = {pid: Event() for pid in ids}
     finished = Event()
     histories = {}
@@ -177,9 +182,7 @@ def run(archive, root, *, ids, rounds_per_policy, max_tokens, workers, target, p
                     raise ValueError(f"Изменился вход для отправки {item.pid}")
             submission_id, results = batches.send(group, existing)
             for pid, item in group.items():
-                status = online._status(results[pid])
-                if status.lower() in {"invalid_test", "invalid_input"}:
-                    status = "invalid_input"
+                status = results[pid]
                 common.write_json(item.folder / "platform.json", dict(
                     status=status, sha256=item.key[1], submission_id=submission_id))
                 item.row.update(status=status if status == "invalid_input" else "platform_" + status,

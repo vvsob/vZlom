@@ -5,6 +5,35 @@ import json
 from . import common, online
 
 
+def team_progress():
+    snapshot = online.request_json("/api/v1/progress", online.credential())
+    if not isinstance(snapshot.get("results"), dict):
+        raise ValueError("Platform progress has no results map")
+    return snapshot
+
+
+def confirmed(value):
+    values = value if isinstance(value, list) else [value]
+    return any(item in ("HACKED", "AC") for item in values)
+
+
+def submission_status(before, after):
+    """Attribute only an unambiguous addition to the saved history for this ID."""
+    if confirmed(before):
+        return "already_confirmed"
+    if isinstance(after, list):
+        history = before if isinstance(before, list) else ([] if before is None else [before])
+        if len(after) != len(history) + 1 or after[:-1] != history:
+            return "ambiguous"
+        after = after[-1]
+    elif after == before:
+        return "ambiguous"
+    if not isinstance(after, str):
+        return "ambiguous"
+    status = online._status(after)
+    return "invalid_input" if status.lower() in ("invalid_test", "invalid_input") else status
+
+
 class PlatformBatches:
     def __init__(self, root):
         self.root = root
@@ -59,9 +88,19 @@ class PlatformBatches:
         else:
             paths = {pid: item.folder / "input.txt" for pid, item in group.items()}
         token = online.credential()
+        before_file = batch / "progress-before.json"
+        if not before_file.exists() and not (batch / "submission.json").exists():
+            common.freeze(before_file, team_progress())
         receipt = online._upload_batch(batch, list(paths), None, token, self.last_submit, paths=paths)
         self.last_submit = max(self.last_submit, receipt["submitted_at"])
         verdict = online._wait_verdict(batch, receipt, token)["results"]
         if any(pid not in verdict for pid in paths):
             raise RuntimeError(f"Платформа вернула неполный вердикт для батча {receipt['submission_id']}")
-        return receipt["submission_id"], verdict
+        before = common.read(before_file) if before_file.is_file() else None
+        statuses = {}
+        for pid in paths:
+            if before is None or before.get("pending_submissions"):
+                statuses[pid] = "ambiguous"
+            else:
+                statuses[pid] = submission_status(before["results"].get(pid), verdict[pid])
+        return receipt["submission_id"], statuses
