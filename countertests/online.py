@@ -333,7 +333,7 @@ def _candidate(pid, item, folder, max_tokens, token, previous, mode="general"):
     return status
 
 
-def _upload_batch(batch, ids, folder, token, last_submit):
+def _upload_batch(batch, ids, folder, token, last_submit, *, paths=None):
     batch.mkdir(parents=True, exist_ok=True)
     receipt_path = batch / "submission.json"
     receipt = read(receipt_path) if receipt_path.exists() else {
@@ -344,12 +344,16 @@ def _upload_batch(batch, ids, folder, token, last_submit):
     write_json(receipt_path, receipt)
     archive = batch / "submission.zip"
     if not archive.exists():
-        with ZipFile(archive, "w", ZIP_DEFLATED) as zip_file:
-            for pid in ids:
-                data = (folder / pid / "input.txt").read_bytes()
-                if len(data) > MAX_UPLOAD:
-                    raise ValueError(f"Input exceeds platform's 15 MiB upload limit: {pid}")
-                zip_file.writestr(pid + ".in", data)
+        with TemporaryDirectory(dir=batch) as scratch:
+            staged = Path(scratch) / "submission.zip"
+            with ZipFile(staged, "w", ZIP_DEFLATED) as zip_file:
+                for pid in ids:
+                    path = paths[pid] if paths is not None else folder / pid / "input.txt"
+                    data = path.read_bytes()
+                    if len(data) > MAX_UPLOAD:
+                        raise ValueError(f"Input exceeds platform's 15 MiB upload limit: {pid}")
+                    zip_file.writestr(pid + ".in", data)
+            staged.replace(archive)
     if archive.stat().st_size > MAX_UPLOAD:
         raise ValueError("Batch exceeds platform's 15 MiB upload limit")
     if "submission_id" not in receipt:

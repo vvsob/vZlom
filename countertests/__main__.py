@@ -29,7 +29,7 @@ def parser():
                      help="по умолчанию combined: resource12 и coverage16 с math-portfolio параллельно")
     run.add_argument("--rounds", type=positive, help="в combined предел каждой политики, по умолчанию 10")
     run.add_argument("--max-tokens", type=positive, help="по умолчанию 4096")
-    run.add_argument("--workers", type=positive, default=1)
+    run.add_argument("--workers", type=positive, default=1, help="параметр режима online; в combined все ID параллельны")
     run.add_argument("--target-own", type=positive)
     status = commands.add_parser("status", help="read a platform submission verdict")
     status.add_argument("submission_id")

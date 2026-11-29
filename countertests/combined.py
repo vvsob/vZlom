@@ -1,15 +1,18 @@
 """Race two independent local searches and retain the first confirmed input per ID."""
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from threading import Event, Lock
+from threading import Event
+from time import monotonic
 from zipfile import ZipFile
 
 from . import adaptive, common, families, generation, judge, online, rounds
 from .oracle_sandbox import OracleError, run_with_oracles
 from .oracles import ProgramPair
+from .platform_batches import PlatformBatches
 
 POLICIES = ("resource12", "coverage16")
 ROUND_LIMIT = 10
@@ -47,11 +50,23 @@ def build_candidate(folder, task, config, scratch):
     return candidate
 
 
-def run_branch(archive, branch, protocol, items, limit, check_stop, submit):
+@dataclass
+class Attempt:
+    pid: str
+    policy: str
+    folder: Path
+    index: int
+    row: dict
+
+    @property
+    def key(self):
+        return self.pid, self.row["input_sha256"]
+
+
+def run_branch(archive, branch, protocol, items, limit, check_stop):
     pid, = protocol["ids"]
     policy = protocol["policy"]
     previous_by_lane = {}
-    history = []
     with TemporaryDirectory(prefix="countertests-oracles-") as scratch:
         scratch = Path(scratch)
         task = None
@@ -61,43 +76,39 @@ def run_branch(archive, branch, protocol, items, limit, check_stop, submit):
             origin = folder / pid
             lane, _ = rounds.policy_at(policy, index)
             if (origin / "verdict.json").exists():
-                row = common.read(origin / "verdict.json")
+                previous_by_lane[lane] = folder
+                if common.read(origin / "verdict.json").get("platform_status") == "AC":
+                    return
+                continue
+            previous = previous_by_lane.get(lane)
+            if policy == "resource12" and index > 1:
+                previous = {pid: [rounds.round_dir(branch, index - 1) / pid]}
+            config, contexts = rounds.round_setup(protocol, [pid], previous, index)
+            if index > 1:
+                last = rounds.round_dir(branch, index - 1) / pid
+                prior = common.read(last / "verdict.json")
+                if "platform_status" in prior:
+                    contexts[pid]["platform_status"] = prior["platform_status"]
+                if policy == "coverage16":
+                    contexts[pid]["latest_execution"] = adaptive.latest_attempt_feedback(last, prior)
+                    if index >= 7:
+                        rounds.apply_math_portfolio(contexts[pid], index, last)
+            common.freeze(folder / "protocol.json", config)
+            common.freeze(folder / "generation-context.json", contexts)
+            generation.generate(archive, folder, [pid], protocol["max_tokens"], workers=1, retries=contexts,
+                                items=items, verbatim_tail=policy == "coverage16" and index >= 7,
+                                check_stop=check_stop)
+            check_stop()
+            if (origin / "candidate.json").exists():
+                row = common.read(origin / "candidate.json")
             else:
-                previous = previous_by_lane.get(lane)
-                if policy == "resource12" and index > 1:
-                    previous = {pid: [rounds.round_dir(branch, index - 1) / pid]}
-                config, contexts = rounds.round_setup(protocol, [pid], previous, index)
-                if index > 1:
-                    last = rounds.round_dir(branch, index - 1) / pid
-                    prior = common.read(last / "verdict.json")
-                    if "platform_status" in prior:
-                        contexts[pid]["platform_status"] = prior["platform_status"]
-                    if policy == "coverage16":
-                        contexts[pid]["latest_execution"] = adaptive.latest_attempt_feedback(last, prior)
-                        if index >= 7:
-                            rounds.apply_math_portfolio(contexts[pid], index, last)
-                common.freeze(folder / "protocol.json", config)
-                common.freeze(folder / "generation-context.json", contexts)
-                generation.generate(archive, folder, [pid], protocol["max_tokens"], workers=1, retries=contexts,
-                                    items=items, verbatim_tail=policy == "coverage16" and index >= 7,
-                                    check_stop=check_stop)
-                check_stop()
-                if (origin / "candidate.json").exists():
-                    row = common.read(origin / "candidate.json")
-                else:
-                    if task is None:
-                        with ZipFile(archive) as z:
-                            task = judge.prepare_task(z, int(pid.split("-")[0]), [pid], scratch / "bin", own_only=True)
-                        task.normal_outputs_only = policy == "coverage16"
-                    row = build_candidate(origin, task, config, scratch / "generator")
-                if row["status"] == "ready":
-                    row.update(submit(origin, index, row))
-                common.write_json(origin / "verdict.json", row)
+                if task is None:
+                    with ZipFile(archive) as z:
+                        task = judge.prepare_task(z, int(pid.split("-")[0]), [pid], scratch / "bin", own_only=True)
+                    task.normal_outputs_only = policy == "coverage16"
+                row = build_candidate(origin, task, config, scratch / "generator")
             previous_by_lane[lane] = folder
-            history.append(dict(round=index, status=row["status"]))
-            common.write_json(branch / "rounds.json", history)
-            if row.get("platform_status") == "AC":
-                break
+            yield Attempt(pid, policy, origin, index, row)
 
 
 def run(archive, root, *, ids, rounds_per_policy, max_tokens, workers, target, policies=POLICIES):
@@ -135,98 +146,110 @@ def run(archive, root, *, ids, rounds_per_policy, max_tokens, workers, target, p
         common.write_json(root / "metrics.json", metrics)
         return metrics
 
-    lock = Lock()
-    aborted = Event()
-    uploads = root / "platform"
-    upload_lock = Lock()
-    last_submit = max((common.read(p).get("submitted_at", 0)
-                       for p in uploads.glob("*/*/submission.json")), default=0)
+    batches = PlatformBatches(root)
+    stopped = {pid: Event() for pid in ids}
+    finished = Event()
+    histories = {}
 
-    def search(pid, policy):
-        def check_stop():
-            with lock:
-                if pid in winners or len(winners) >= target or aborted.is_set():
-                    raise SearchStopped
+    def persist(item):
+        common.write_json(item.folder / "verdict.json", item.row)
+        branch = root / item.policy / item.pid
+        if branch not in histories:
+            histories[branch] = [
+                dict(round=i, status=common.read(rounds.round_dir(branch, i) / item.pid / "verdict.json")["status"])
+                for i in range(1, item.index)
+            ]
+        history = histories[branch]
+        history.append(dict(round=item.index, status=item.row["status"]))
+        common.write_json(branch / "rounds.json", history)
 
-        def record(folder, index, verdict, status, submission_id):
-            with lock:
-                if pid in winners or len(winners) >= target:
-                    return
-                data = (folder / "input.txt").read_bytes()
-                digest = sha256(data).hexdigest()
-                if digest != verdict["input_sha256"]:
-                    raise ValueError(f"Изменился подтверждённый вход {pid}")
-                receipt = dict(id=pid, policy=policy, round=index, status=status,
-                               sha256=digest, submission_id=submission_id, confirmed_at=datetime.now(timezone.utc).isoformat())
-                staging = confirmed / (pid + ".tmp")
-                staging.write_bytes(data)
-                staging.replace(confirmed / (pid + ".in"))
-                common.write_json(receipts / (pid + ".json"), receipt)
-                winners[pid] = receipt
-                save_metrics()
-                print(f"{pid}: {policy}, раунд {index}, {receipt['status']}", flush=True)
-
-        def submit(folder, index, verdict):
-            nonlocal last_submit
-            digest = verdict["input_sha256"]
-            if common.digest(folder / "input.txt") != digest:
-                raise ValueError(f"Изменился вход для отправки {pid}")
-            # One receipt per ID and exact input, shared by both policies and by retries.
-            batch = uploads / pid / digest
-            with upload_lock:
-                check_stop()
-                token = online.credential()
-                receipt = online._upload_batch(batch, [pid], folder.parent, token, last_submit)
-                last_submit = max(last_submit, receipt["submitted_at"])
-                result = online._wait_verdict(batch, receipt, token)
-                if pid not in result.get("results", {}):
-                    raise RuntimeError(f"Платформа не вернула вердикт для {pid}")
-                status = online._status(result["results"][pid])
+    def flush(ready):
+        for group, existing in batches.groups(ready):
+            group = {pid: item for pid, item in group.items() if pid not in winners}
+            if not group or len(winners) >= target:
+                continue
+            for item in group.values():
+                if common.digest(item.folder / "input.txt") != item.key[1]:
+                    raise ValueError(f"Изменился вход для отправки {item.pid}")
+            submission_id, results = batches.send(group, existing)
+            for pid, item in group.items():
+                status = online._status(results[pid])
                 if status.lower() in {"invalid_test", "invalid_input"}:
                     status = "invalid_input"
-                common.write_json(folder / "platform.json", dict(status=status, sha256=digest,
-                                  submission_id=receipt["submission_id"]))
-                print(f"Платформа: {pid}, {policy}, раунд {index}: {status}", flush=True)
+                common.write_json(item.folder / "platform.json", dict(
+                    status=status, sha256=item.key[1], submission_id=submission_id))
+                item.row.update(status=status if status == "invalid_input" else "platform_" + status,
+                                platform_status=status, submission_id=submission_id)
                 if status == "AC":
-                    record(folder, index, verdict, status, receipt["submission_id"])
-                return dict(status=status if status == "invalid_input" else "platform_" + status,
-                            platform_status=status, submission_id=receipt["submission_id"])
+                    staging = confirmed / (pid + ".tmp")
+                    data = (item.folder / "input.txt").read_bytes()
+                    if sha256(data).hexdigest() != item.key[1]:
+                        raise ValueError(f"Изменился подтверждённый вход {pid}")
+                    staging.write_bytes(data)
+                    staging.replace(confirmed / (pid + ".in"))
+                    receipt = dict(id=pid, policy=item.policy, round=item.index, status=status,
+                                   sha256=item.key[1], submission_id=submission_id,
+                                   confirmed_at=datetime.now(timezone.utc).isoformat())
+                    common.write_json(receipts / (pid + ".json"), receipt)
+                    winners[pid] = receipt
+                    stopped[pid].set()
+                    if len(winners) >= target:
+                        finished.set()
+                    save_metrics()
+                persist(item)
+                print(f"Платформа: {pid}, {item.policy}, раунд {item.index}: {status}", flush=True)
+        ready.clear()
 
-        try:
-            check_stop()
-            branch = root / policy / pid
-            protocol = dict(base, version=2, strategy=common.PROTOCOL, ids=[pid], target_ids=[pid],
-                            policy=policy, retry_diagnostics=True, judge="platform")
-            if policy == "coverage16":
-                protocol.update(math_portfolio=True, batch_inputs_from_round=2, stdin_plan=True,
-                                latest_attempt_feedback=True, normal_outputs_only=True)
-            common.freeze(branch / "protocol.json", protocol)
-            run_branch(archive, branch, protocol, items, rounds_per_policy, check_stop, submit)
-        except SearchStopped:
-            return
-        except Exception:
-            # An in-flight model request can fail after its peer has already won.
-            with lock:
-                if (pid in winners and winners[pid]["policy"] != policy) or (pid not in winners and len(winners) >= target):
-                    return
-                aborted.set()
-            raise
-
-    def search_pair(pid):
-        with lock:
-            if pid in winners or len(winners) >= target or aborted.is_set():
-                return
-        with ThreadPoolExecutor(max_workers=len(policies)) as pair:
-            futures = [pair.submit(search, pid, policy) for policy in policies]
-            for future in as_completed(futures):
-                future.result()
+    def branch_for(pid, policy):
+        def check_stop():
+            if stopped[pid].is_set() or finished.is_set():
+                raise SearchStopped
+        branch = root / policy / pid
+        protocol = dict(base, version=2, strategy=common.PROTOCOL, ids=[pid], target_ids=[pid],
+                        policy=policy, retry_diagnostics=True, judge="platform")
+        if policy == "coverage16":
+            protocol.update(math_portfolio=True, batch_inputs_from_round=2, stdin_plan=True,
+                            latest_attempt_feedback=True, normal_outputs_only=True)
+        common.freeze(branch / "protocol.json", protocol)
+        return run_branch(archive, branch, protocol, items, rounds_per_policy, check_stop)
 
     save_metrics()
-    with ThreadPoolExecutor(max_workers=workers) as pool:
-        futures = [pool.submit(search_pair, pid) for pid in ids]
-        try:
-            for future in as_completed(futures):
-                future.result()
-        finally:
-            aborted.set()
+    branches = {(pid, policy): branch_for(pid, policy) for pid in ids if pid not in winners
+                for policy in policies}
+    try:
+        with ThreadPoolExecutor(max_workers=max(1, len(branches))) as pool:
+            try:
+                for _ in range(rounds_per_policy):
+                    if len(winners) >= target:
+                        break
+                    pending = {pool.submit(next, branch, None): pid for (pid, _), branch in branches.items()
+                               if pid not in winners}
+                    ready = []
+                    deadline = monotonic() + online.BATCH_INTERVAL
+                    while pending:
+                        timeout = max(0, deadline - monotonic()) if ready else None
+                        done, _ = wait(pending, timeout=timeout, return_when=FIRST_COMPLETED)
+                        for future in done:
+                            pid = pending.pop(future)
+                            if pid in winners or finished.is_set():
+                                continue
+                            try:
+                                item = future.result()
+                            except SearchStopped:
+                                continue
+                            if item is not None:
+                                if item.row["status"] == "ready":
+                                    ready.append(item)
+                                else:
+                                    persist(item)
+                        # Flush early once unfinished work can only produce duplicate ZIP names.
+                        possible = set(pending.values()) - winners.keys()
+                        if ready and (monotonic() >= deadline or possible <= {item.pid for item in ready}):
+                            flush(ready)
+                            deadline = monotonic() + online.BATCH_INTERVAL
+            finally:
+                finished.set()
+    finally:
+        for branch in branches.values():
+            branch.close()
     return save_metrics()

@@ -87,7 +87,7 @@ class StrictTests(unittest.TestCase):
                 with patch.object(sys, "argv", ["countertests", "run", "--archive", str(archive),
                                                 "--run-dir", str(root), *args]):
                     self.assertEqual(main(), 0)
-            with patch("countertests.combined.run_branch") as evaluate:
+            with patch("countertests.combined.run_branch", side_effect=lambda *args: (item for item in ())) as evaluate:
                 cli()
                 self.assertEqual(common.read(root / "protocol.json")["policy"], "combined")
                 self.assertEqual(evaluate.call_count, 2)

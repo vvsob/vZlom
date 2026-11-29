@@ -119,6 +119,59 @@ class CombinedTests(unittest.TestCase):
         self.assertEqual(len(replies), 8)
         self.assertEqual(sum("Contest platform verdict" in text for text in replies), 4)
 
+    def test_four_ids_and_both_policies_enter_first_plan_concurrently(self):
+        ids = ["2-1", "2-2", "2-3", "2-4"]
+        with ZipFile(self.archive, "a") as archive:
+            for pid in ids[1:]:
+                archive.writestr("2/" + pid + ".py", "print(1)")
+        self.args.rounds = 1
+        self.args.workers = 1
+        gate = Barrier(8, timeout=10)
+        def model(req, key):
+            if "Your own plan" not in req["messages"][-1]["content"]:
+                gate.wait()
+            return {"choices": [{"message": {"content": "plain text"}}]}
+        with patch.object(generation, "_credential", return_value="test"), \
+             patch.object(generation, "_post", side_effect=model) as api:
+            cli.execute(self.args)
+        self.assertEqual(api.call_count, 16)
+        for pid in ids:
+            for policy in ("resource12", "coverage16"):
+                self.assertTrue((self.root / policy / pid / "rounds.json").is_file())
+
+    def test_default_workers_batch_both_ids_and_resume_the_same_upload(self):
+        with ZipFile(self.archive, "a") as archive:
+            archive.writestr("2/2-2.py", "print(min(int(input()), int(input())))")
+        self.args.rounds = 1
+        uploads = []
+        polls = []
+        def platform(path, token, *, body=None, **kwargs):
+            if body is not None:
+                from io import BytesIO
+                with ZipFile(BytesIO(body)) as bundle:
+                    uploads.append({name: bundle.read(name) for name in bundle.namelist()})
+                return {"submission_id": "shared"}
+            polls.append(path)
+            if len(polls) == 1:
+                raise RuntimeError("interrupted during poll")
+            return {"state": "DONE", "results": {"2-1": "HACKED", "2-2": "NOT_HACKED"}}
+        def model(req, key):
+            answer = ("def make_cases(): yield '6\\n9\\n'\n"
+                      "def size_bounds(): return (1, 1)\n"
+                      "def make_case(n): return '6\\n9\\n'")
+            return {"choices": [{"message": {"content": answer}}]}
+        with patch.object(online, "credential", return_value="test"), \
+             patch.object(online, "request_json", side_effect=platform), \
+             patch.object(generation, "_credential", return_value="test"), \
+             patch.object(generation, "_post", side_effect=model), patch.object(online, "COOLDOWN", 0):
+            with self.assertRaisesRegex(RuntimeError, "interrupted during poll"):
+                cli.execute(self.args)
+            cli.execute(self.args)
+        self.assertEqual(uploads, [{"2-1.in": b"6\n9\n", "2-2.in": b"6\n9\n"}])
+        self.assertEqual(polls, ["/api/v1/submissions/shared"] * 2)
+        self.assertEqual(common.read(self.root / "metrics.json")["own"], ["2-1"])
+        self.assertEqual(common.read(self.root / "first-confirmed/2-1.json")["submission_id"], "shared")
+
     def test_unresolved_gets_ten_rounds_in_each_policy(self):
         # An undecodable generator records a miss without executing model code.
         def model(request, key):
