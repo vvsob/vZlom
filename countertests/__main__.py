@@ -5,6 +5,7 @@ import fcntl
 import json
 from pathlib import Path
 import sys
+import time
 from zipfile import BadZipFile
 
 from . import online
@@ -49,9 +50,18 @@ def execute(args):
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             raise ValueError("Another process is already using this run directory") from None
-        metrics = online.run(archive, root, ids=args.ids, rounds=args.rounds,
-                             max_tokens=args.max_tokens, workers=args.workers,
-                             target=args.target_own)
+        while True:
+            try:
+                metrics = online.run(archive, root, ids=args.ids, rounds=args.rounds,
+                                     max_tokens=args.max_tokens, workers=args.workers,
+                                     target=args.target_own)
+                break
+            except RuntimeError as exc:
+                if not str(exc).startswith("Platform connection failed:"):
+                    raise
+                print(f"Сеть платформы недоступна ({exc}); повтор через 15 секунд.",
+                      file=sys.stderr, flush=True)
+                time.sleep(15)
     print(f"Подтверждено платформой: {len(metrics['own'])}/{metrics['total']}.")
     print(root / "metrics.json")
 

@@ -9,10 +9,27 @@ from unittest.mock import patch
 from zipfile import ZipFile
 
 from countertests import online
+from countertests import __main__ as cli
 from countertests.common import write_json
 
 
 class OnlineTests(unittest.TestCase):
+    def test_cli_resumes_after_transient_platform_timeout(self):
+        with TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            archive = root / "problems.zip"
+            archive.write_bytes(b"archive")
+            args = cli.parser().parse_args([
+                "run", "--archive", str(archive), "--run-dir", str(root / "run"),
+            ])
+            with patch.object(cli.online, "run", side_effect=[
+                RuntimeError("Platform connection failed: TimeoutError"),
+                {"own": ["1-1"], "total": 1, "rounds": 1},
+            ]) as run, patch.object(cli.time, "sleep") as sleep:
+                cli.execute(args)
+            self.assertEqual(run.call_count, 2)
+            sleep.assert_called_once_with(15)
+
     def test_interrupted_stage_reuses_original_request(self):
         with TemporaryDirectory() as scratch:
             folder = Path(scratch)
