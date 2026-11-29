@@ -179,8 +179,14 @@ def round_setup(protocol, ids, previous, index):
                 evidence = adaptive.execution_feedback(folder, row)
                 evidence["plan"] = adaptive.excerpt(read(folder / "plan/response.json")["content"], 1800)
                 if resource_search:
+                    oracle = row.get("oracles", {})
+                    if protocol["policy"] == "resource12":
+                        hint = adaptive.stdin_retry_instruction(oracle, evidence["status"])
+                        if hint:
+                            evidence.pop("diagnostic", None)
+                            evidence["next_step"] = hint
                     for key in ("first_compared", "largest_compared"):
-                        size = row.get("oracles", {}).get(key)
+                        size = oracle.get(key)
                         if size:
                             evidence[key] = {field: size[field] for field in ("bytes", "lines")}
                     evidence["generator_excerpt"] = adaptive.excerpt(read(folder / "code/response.json")["content"], 4800)

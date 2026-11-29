@@ -94,7 +94,11 @@ def run_branch(archive, branch, protocol, items, limit, check_stop):
                     if index >= 7:
                         rounds.apply_math_portfolio(contexts[pid], index, last)
             common.freeze(folder / "protocol.json", config)
-            common.freeze(folder / "generation-context.json", contexts)
+            context_file = folder / "generation-context.json"
+            if context_file.is_file():
+                contexts = common.read(context_file)
+            else:
+                common.freeze(context_file, contexts)
             generation.generate(archive, folder, [pid], protocol["max_tokens"], workers=1, retries=contexts,
                                 items=items, verbatim_tail=policy == "coverage16" and index >= 7,
                                 check_stop=check_stop)

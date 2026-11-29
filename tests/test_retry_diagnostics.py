@@ -107,6 +107,34 @@ class RetryDiagnosticsTests(unittest.TestCase):
                 counts.update(distinct_valid=valid, distinct_compared=compared, invalid_inputs=rejected)
                 self.assertNotIn("next_step", adaptive.latest_attempt_feedback(origin, row))
 
+    def test_resource12_retries_the_stdin_format_only_after_all_inputs_were_rejected(self):
+        pid = "2-1"
+        with TemporaryDirectory() as temp:
+            origin = Path(temp) / "01" / pid
+            common.write_json(origin / "plan/response.json", {"content": "own plan"})
+            common.write_json(origin / "code/response.json", {"content": "own constructor"})
+            for valid, compared, rejected, status, expect_hint in [
+                (0, 0, 2, "generator_no_legal_input", True),
+                (0, 0, 0, "invalid_input", True),
+                (1, 0, 1, "candidate", False),
+                (1, 1, 1, "candidate", False),
+                (0, 0, 0, "no_candidate", False),
+            ]:
+                with self.subTest(valid=valid, compared=compared, rejected=rejected, status=status):
+                    counts = dict(distinct_inputs=valid + rejected, distinct_valid=valid,
+                                  distinct_compared=compared, invalid_inputs=rejected)
+                    row = dict(status=status, against={}, oracles=counts, detail="private validator detail")
+                    common.write_json(origin / "verdict.json", row)
+                    coverage = adaptive.latest_attempt_feedback(origin, row)
+                    _, retries = rounds.round_setup({"policy": "resource12"}, [pid], {pid: [origin]}, 2)
+                    for plan in (None, "next plan"):
+                        request = generation._payload("statement", "submission", 4096, plan, retries[pid])
+                        user = request["messages"][-1]["content"]
+                        self.assertEqual("from the first field through the end" in user, expect_hint)
+                        if expect_hint:
+                            self.assertIn(coverage["next_step"], user)
+                            self.assertNotIn("private validator detail", user)
+
     def test_distinct_counts_separate_validated_from_compared(self):
         task = SimpleNamespace(number=2, reference="ref", submissions={"2-1": "sub"}, run=lambda p, d: "1")
         pair = ProgramPair(task, "2-1")

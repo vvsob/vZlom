@@ -91,6 +91,17 @@ def excerpt(text, limit):
     return text[:half] + marker + text[-half:]
 
 
+def stdin_retry_instruction(oracle, status):
+    if (not oracle.get("distinct_compared") and not oracle.get("distinct_valid")
+            and (oracle.get("invalid_inputs") or status == "invalid_input")):
+        return (
+            "Your previous attempt had rejected input and no completed comparison. Keep its test hypothesis. "
+            "Trace how the submitted program reads your complete serialized stdin from the first field "
+            "through the end. Correct the input construction in the interface requested for this round."
+        )
+    return None
+
+
 def latest_attempt_feedback(folder, row):
     """Only own observations. The counters cover distinct inputs queried by the generator."""
     oracle = row.get("oracles", {})
@@ -100,15 +111,11 @@ def latest_attempt_feedback(folder, row):
                     inputs_requested=oracle.get("distinct_inputs", 0),
                     inputs_valid=oracle.get("distinct_valid", 0),
                     inputs_compared=oracle.get("distinct_compared", 0))
-    if (not feedback["inputs_compared"] and not feedback["inputs_valid"]
-            and (oracle.get("invalid_inputs", 0) or status == "invalid_input")):
+    instruction = stdin_retry_instruction(oracle, status)
+    if instruction:
         feedback["previous_plan"] = read(folder / "plan/response.json")["content"]
         feedback["previous_generator_response"] = read(folder / "code/response.json")["content"]
-        feedback["next_step"] = (
-            "Your previous attempt had rejected input and no completed comparison. Keep its test hypothesis. "
-            "Trace how the submitted program reads your complete serialized stdin from the first field "
-            "through the end. Correct the input construction in the interface requested for this round."
-        )
+        feedback["next_step"] = instruction
     return feedback
 
 
