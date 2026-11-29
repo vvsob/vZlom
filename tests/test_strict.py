@@ -79,14 +79,14 @@ class StrictTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 strict.import_veto(p, h, {"2-1"})
 
-    def test_clean_defaults_and_legacy_resume_with_omitted_options(self):
+    def test_clean_defaults_and_reject_legacy_run(self):
         with TemporaryDirectory() as tmp:
             root, archive = Path(tmp) / "run", Path(tmp) / "archive.zip"
             make_archive(archive)
-            def cli(*args):
+            def cli(*args, exit_code=0):
                 with patch.object(sys, "argv", ["countertests", "run", "--archive", str(archive),
                                                 "--run-dir", str(root), *args]):
-                    self.assertEqual(main(), 0)
+                    self.assertEqual(main(), exit_code)
             with patch("countertests.platform_batches.team_progress", return_value={"results": {}}), \
                  patch("countertests.combined.run_branch", side_effect=lambda *args: (item for item in ())) as evaluate:
                 cli()
@@ -94,11 +94,12 @@ class StrictTests(unittest.TestCase):
                 self.assertEqual(evaluate.call_count, 2)
                 for call in evaluate.call_args_list:
                     self.assertEqual(call.args[2]["judge"], "platform")
-                    self.assertEqual(call.args[4], 10)
+                    self.assertEqual(call.args[4], 8)
 
-            # A previous online run keeps its platform judge when resumed without a policy.
-            root = Path(tmp) / "online"
-            common.write_json(root / "protocol.json", {"version": 3, "max_tokens": 321})
-            with patch("countertests.online.run", return_value={"own": [], "total": 1}) as online:
-                cli()
-                self.assertEqual(online.call_args.kwargs["max_tokens"], 321)
+            root = Path(tmp) / "legacy"
+            protocol = {"version": 3, "max_tokens": 321}
+            common.write_json(root / "protocol.json", protocol)
+            with patch("countertests.combined.run") as combined:
+                cli(exit_code=1)
+                combined.assert_not_called()
+            self.assertEqual(common.read(root / "protocol.json"), protocol)

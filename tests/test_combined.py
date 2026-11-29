@@ -23,6 +23,11 @@ class CombinedTests(unittest.TestCase):
         self.args = cli.parser().parse_args(["run", "--archive", str(self.archive),
                                              "--run-dir", str(self.root)])
 
+    def test_old_online_policy_is_rejected(self):
+        with self.assertRaises(SystemExit):
+            cli.parser().parse_args(["run", "--archive", str(self.archive), "--run-dir",
+                                     str(self.root), "--policy", "online"])
+
     def test_resource_stops_coverage_and_survives_resume(self):
         self.exercise_race("resource12")
 
@@ -175,19 +180,19 @@ class CombinedTests(unittest.TestCase):
         self.assertEqual(common.read(self.root / "metrics.json")["own"], ["2-1"])
         self.assertEqual(common.read(self.root / "first-confirmed/2-1.json")["submission_id"], "shared")
 
-    def test_unresolved_gets_ten_rounds_in_each_policy(self):
+    def test_unresolved_gets_eight_rounds_in_each_policy(self):
         # An undecodable generator records a miss without executing model code.
         def model(request, key):
             return {"choices": [{"message": {"content": "plain text"}}]}
         with patch.object(generation, "_credential", return_value="test"), \
              patch.object(generation, "_post", side_effect=model) as api:
             cli.execute(self.args)
-            self.assertEqual(api.call_count, 40)
+            self.assertEqual(api.call_count, 32)
             cli.execute(self.args)
-            self.assertEqual(api.call_count, 40)
+            self.assertEqual(api.call_count, 32)
         for policy in ("resource12", "coverage16"):
             branch = self.root / policy / "2-1"
-            self.assertEqual(len(common.read(branch / "rounds.json")), 10)
+            self.assertEqual(len(common.read(branch / "rounds.json")), 8)
         coverage = self.root / "coverage16/2-1"
         self.assertTrue(common.read(coverage / "protocol.json")["normal_outputs_only"])
         ctx = common.read(coverage / "rounds/07/generation-context.json")["2-1"]

@@ -91,7 +91,7 @@ class PlatformBatches:
         before_file = batch / "progress-before.json"
         if not before_file.exists() and not (batch / "submission.json").exists():
             common.freeze(before_file, team_progress())
-        receipt = online._upload_batch(batch, list(paths), None, token, self.last_submit, paths=paths)
+        receipt = online._upload_batch(batch, list(paths), token, self.last_submit, paths=paths)
         self.last_submit = max(self.last_submit, receipt["submitted_at"])
         verdict = online._wait_verdict(batch, receipt, token)["results"]
         if any(pid not in verdict for pid in paths):
