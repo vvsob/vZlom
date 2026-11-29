@@ -1,12 +1,17 @@
 """Generate countertests and use the contest platform as the only judge."""
 
+import ast
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
 from hashlib import sha256
 import json
 import os
 from pathlib import Path
 import re
+import shutil
 import ssl
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
 import time
 from urllib.error import HTTPError, URLError
 from urllib.request import HTTPSHandler, Request, build_opener
@@ -19,10 +24,16 @@ from .common import digest, freeze, load_inputs, read, write_json
 SERVER = "https://hack-contest.hse-hack-club.ru"
 MODEL = "Qwen/Qwen3-Coder-Next"
 MAX_UPLOAD = 15 * 1024 * 1024
-MIN_STRESS_BYTES = 1024
 COOLDOWN = 30
 BATCH_INTERVAL = 300
+GENERATOR_SECONDS = 20
+GENERATOR_MEMORY_KIB = 512 * 1024
 STATUS_NAMES = {"HACKED": "AC", "NOT_HACKED": "WA"}
+GENERATOR_PLAN_SUFFIX = (
+    " Plan a Python 3 program that prints the complete input when run once with no stdin. "
+    "The program must construct large cases algorithmically. It has no reference or "
+    "submission oracle; the contest platform will evaluate its output."
+)
 PLAN_SYSTEM = (
     "Find a legal input that makes this submitted program fail the stated problem. "
     "Read the stated CPU time and memory limits and maximum input sizes. Analyze this "
@@ -63,22 +74,17 @@ RUNTIME_PLAN_SYSTEM = (
     "up to the failing operation. If no crash is plausible, choose the most suspicious "
     "reachable boundary path and explain the uncertainty."
 )
-INPUT_SYSTEM = (
-    "Return exactly one COMPLETE legal stdin file that is likely to fail the submitted program. "
-    "Return only JSON with either a string property input or a chunks array. "
-    "A chunk is {\"text\":\"literal\"}, {\"repeat\":\"literal\",\"count\":integer}, "
-    "or {\"range\":{\"start\":1,\"step\":1,\"count\":200000,\"separator\":\" \",\"suffix\":\"\\n\"}}. "
-    "concatenate chunks to form the exact file. Use chunks for large repetitive inputs. "
-    "Use the range chunk for arithmetic sequences; never enumerate thousands of numbers literally. "
-    "Escape newlines in JSON strings. Do not return Python code, explanations, or Markdown. "
-    "For a TL or ML plan, use a legal worst-case scale and construct it compactly with "
-    "chunks and repeat counts when needed. Ensure declared sizes match generated data. "
-    "The completed input must respect every stated bound and fit within 15 MiB. "
-    "No local program execution or oracle is available."
+CODE_SYSTEM = (
+    "Implement the plan as an executable Python 3 generator. Return only JSON with "
+    "python_lines, an array of Python source lines with indentation. The script has no stdin "
+    "and must print exactly one complete legal input file. Construct large arrays with loops "
+    "or joins; never list thousands of values in your response. Match every declared count "
+    "and global bound, and keep stdout under 15 MiB. The generator has no reference or "
+    "submission oracle and must not access the network or files. Do not print explanations."
 )
-TIME_INPUT_SYSTEM = INPUT_SYSTEM + " This attempt must implement the time stress plan, not a small correctness example."
-MEMORY_INPUT_SYSTEM = INPUT_SYSTEM + " This attempt must implement the memory stress plan, not a small correctness example."
-RUNTIME_INPUT_SYSTEM = INPUT_SYSTEM + " This attempt must implement the statically identified runtime failure path."
+TIME_CODE_SYSTEM = CODE_SYSTEM + " Implement the time-limit stress plan at its intended legal scale."
+MEMORY_CODE_SYSTEM = CODE_SYSTEM + " Implement the memory-limit stress plan at its intended legal scale."
+RUNTIME_CODE_SYSTEM = CODE_SYSTEM + " Implement the statically identified runtime failure path."
 
 
 def credential():
@@ -158,68 +164,95 @@ def _stage(folder, name, messages, max_tokens, token):
     return read(response)
 
 
-def _parse_input(content):
-    text = content.strip()
-    if text.startswith("```"):
-        text = re.sub(r"\A```(?:json|text)?\s*\n|\n```\s*\Z", "", text)
-    try:
-        parsed = json.loads(text)
-    except ValueError:
-        return ""
-    if not isinstance(parsed, dict):
-        return ""
-    if isinstance(parsed.get("input"), str):
-        return parsed["input"]
-    chunks = parsed.get("chunks")
-    if not isinstance(chunks, list) or not chunks:
-        return ""
-    parts = []
-    size = 0
-    for chunk in chunks:
-        if not isinstance(chunk, dict):
-            return ""
-        if set(chunk) == {"text"} and isinstance(chunk["text"], str):
-            part = chunk["text"]
-            part_size = len(part.encode())
-        elif (set(chunk) == {"repeat", "count"} and isinstance(chunk["repeat"], str)
-              and type(chunk["count"]) is int and 0 <= chunk["count"] <= 1_000_000):
-            part_size = len(chunk["repeat"].encode()) * chunk["count"]
-            if size + part_size > MAX_UPLOAD:
-                return ""
-            part = chunk["repeat"] * chunk["count"]
-        elif set(chunk) == {"range"} and isinstance(chunk["range"], dict):
-            spec = chunk["range"]
-            if (set(spec) - {"start", "step", "count", "separator", "suffix"}
-                    or not {"start", "step", "count"} <= set(spec)
-                    or type(spec["start"]) is not int or type(spec["step"]) is not int
-                    or type(spec["count"]) is not int or not 0 <= spec["count"] <= 1_000_000
-                    or not isinstance(spec.get("separator", " "), str)
-                    or not isinstance(spec.get("suffix", ""), str)):
-                return ""
-            separator = spec.get("separator", " ")
-            suffix = spec.get("suffix", "")
-            values = []
-            part_size = len(suffix.encode())
-            for index in range(spec["count"]):
-                value = str(spec["start"] + spec["step"] * index)
-                part_size += len(value.encode()) + (len(separator.encode()) if index else 0)
-                if size + part_size > MAX_UPLOAD:
-                    return ""
-                values.append(value)
-            part = separator.join(values) + suffix
+def _parse_generator(content):
+    blocks = re.findall(r"(?ims)^ {0,3}```(?:json|python3?|py)?[ \t]*\r?\n(.*?)^ {0,3}```[ \t]*$", content)
+    for candidate in [content.strip(), *reversed(blocks)]:
+        try:
+            parsed = json.loads(candidate)
+        except (ValueError, RecursionError):
+            source = candidate
         else:
-            return ""
-        size += part_size
-        if size > MAX_UPLOAD:
-            return ""
-        parts.append(part)
-    return "".join(parts)
+            lines = parsed.get("python_lines") if isinstance(parsed, dict) else None
+            if not isinstance(lines, list) or not lines or not all(isinstance(line, str) for line in lines):
+                continue
+            source = "\n".join(lines)
+        if len(source.encode()) > 200_000:
+            continue
+        try:
+            tree = ast.parse(source)
+        except (SyntaxError, ValueError, RecursionError):
+            continue
+        if tree.body and any(not isinstance(node, ast.Expr) or isinstance(node.value, ast.Call)
+                             for node in tree.body):
+            return source.rstrip("\r\n") + "\n"
+    return ""
 
 
 def _valid_input(data):
     if not data or "\x00" in data or len(data.encode()) > MAX_UPLOAD:
         return False
     return True
+
+
+def _sandbox_profile(source_path):
+    runner = Path(__file__).with_name("generator_runner.py").resolve()
+    return ("(version 1)(allow default)(deny network*)(deny file-write*)"
+            "(deny process-fork)(deny file-read* (subpath " + json.dumps(str(Path.home())) + "))"
+            "(allow file-read* (literal " + json.dumps(str(runner)) + "))"
+            "(allow file-read* (literal " + json.dumps(str(source_path)) + "))")
+
+
+def _execute_generator(source_path):
+    launcher = shutil.which("sandbox-exec")
+    if not launcher:
+        return "", "sandbox-exec is required to run a model-generated generator"
+    runner = Path(__file__).with_name("generator_runner.py").resolve()
+    with TemporaryDirectory(prefix="vzlom-generator-") as scratch:
+        scratch = Path(scratch)
+        stdout_path = scratch / "stdout"
+        stderr_path = scratch / "stderr"
+        command = [launcher, "-p", _sandbox_profile(source_path), sys.executable,
+                   "-I", "-S", "-B", str(runner), str(source_path), str(MAX_UPLOAD)]
+        environment = {"PATH": "/usr/bin:/bin", "LC_ALL": "C", "PYTHONHASHSEED": "0"}
+        try:
+            with stdout_path.open("wb") as output, stderr_path.open("wb") as errors:
+                process = subprocess.Popen(command, stdin=subprocess.DEVNULL,
+                                           stdout=output, stderr=errors, cwd=scratch,
+                                           env=environment, start_new_session=True)
+                deadline = time.monotonic() + GENERATOR_SECONDS
+                failure = ""
+                while process.poll() is None:
+                    if time.monotonic() >= deadline:
+                        failure = "generator exceeded wall-time limit"
+                    elif stdout_path.stat().st_size > MAX_UPLOAD:
+                        failure = "generator output exceeded 15 MiB"
+                    else:
+                        snapshot = subprocess.run(["/bin/ps", "-o", "rss=", "-p", str(process.pid)],
+                                                  capture_output=True, text=True, timeout=2)
+                        rss = snapshot.stdout.strip()
+                        if rss.isdigit() and int(rss) > GENERATOR_MEMORY_KIB:
+                            failure = "generator exceeded 512 MiB resident memory"
+                    if failure:
+                        process.kill()
+                        break
+                    time.sleep(0.1)
+                process.wait()
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            if "process" in locals() and process.poll() is None:
+                process.kill()
+                process.wait()
+            return "", f"generator sandbox failed: {type(exc).__name__}"
+        if failure:
+            return "", failure
+        if stdout_path.stat().st_size > MAX_UPLOAD:
+            return "", "generator output exceeded 15 MiB"
+        if process.returncode:
+            diagnostic = stderr_path.read_bytes()[-500:].decode(errors="replace").strip()
+            return "", f"generator exited {process.returncode}: {diagnostic}"
+        try:
+            return stdout_path.read_bytes().decode("utf-8"), ""
+        except UnicodeDecodeError:
+            return "", "generator output is not UTF-8"
 
 
 def _candidate(pid, item, folder, max_tokens, token, previous, mode="general"):
@@ -231,50 +264,46 @@ def _candidate(pid, item, folder, max_tokens, token, previous, mode="general"):
                     "WA = test did not break it): " + previous["status"])
         if previous.get("input_preview"):
             feedback += "\nPrevious input prefix:\n" + previous["input_preview"]
+        if previous.get("detail"):
+            feedback += "\nPrevious generator issue: " + previous["detail"][:300]
         if ("INVALID_TEST" in previous["status"]
                 or previous["status"] == "invalid_or_missing_input"):
             feedback += "\nFirst correct the input format and all constraints."
         feedback += "\nChoose a meaningfully different hypothesis or input."
     plan_system = {"general": PLAN_SYSTEM, "time": TIME_PLAN_SYSTEM,
                    "memory": MEMORY_PLAN_SYSTEM, "runtime": RUNTIME_PLAN_SYSTEM}[mode]
-    input_system = {"general": INPUT_SYSTEM, "time": TIME_INPUT_SYSTEM,
-                    "memory": MEMORY_INPUT_SYSTEM, "runtime": RUNTIME_INPUT_SYSTEM}[mode]
+    code_system = {"general": CODE_SYSTEM, "time": TIME_CODE_SYSTEM,
+                   "memory": MEMORY_CODE_SYSTEM, "runtime": RUNTIME_CODE_SYSTEM}[mode]
     plan = _stage(folder, "plan" if mode == "general" else "plan_" + mode, [
-        {"role": "system", "content": plan_system},
+        {"role": "system", "content": plan_system + GENERATOR_PLAN_SUFFIX},
         {"role": "user", "content": user + feedback},
     ], max_tokens, token)["content"]
-    input_stage = "input" if mode == "general" else "input_" + mode
-    input_user = user + feedback + "\n\nYour plan\n" + plan
+    code_stage = "code" if mode == "general" else "code_" + mode
+    code_user = user + feedback + "\n\nYour generator plan\n" + plan
     data = ""
-    reason = ""
+    reason = "no valid generator code"
     for attempt in range(3):
-        stage_name = input_stage if attempt == 0 else input_stage + ("_retry" if attempt == 1 else "_retry2")
-        system = input_system
-        if attempt:
-            system += (" Your previous answer failed: " + reason +
-                       " Return one complete JSON object. If the input declares N values, "
-                       "include all N values. Use repeat or range chunks instead of listing "
-                       "numbers literally; never return only a header.")
+        stage_name = code_stage if attempt == 0 else code_stage + ("_retry" if attempt == 1 else "_retry2")
+        system = code_system + (" Previous generator failed: " + reason + ". Fix it." if attempt else "")
         result = _stage(folder, stage_name, [
             {"role": "system", "content": system},
-            {"role": "user", "content": input_user},
+            {"role": "user", "content": code_user},
         ], max_tokens, token)
-        data = _parse_input(result["content"]) if result.get("finish_reason") != "length" else ""
-        if _valid_input(data) and (mode not in ("time", "memory")
-                                   or len(data.encode()) >= MIN_STRESS_BYTES):
+        source = _parse_generator(result["content"]) if result.get("finish_reason") != "length" else ""
+        if not source:
+            reason = "model returned truncated or invalid Python source"
+            continue
+        generator_path = folder / "generator.py"
+        generator_path.write_text(source, encoding="utf-8")
+        data, reason = _execute_generator(generator_path.resolve())
+        if _valid_input(data):
             break
-        if result.get("finish_reason") == "length":
-            reason = "truncated by the model token limit"
-        elif _valid_input(data):
-            reason = f"only {len(data.encode())} bytes, too small for a resource stress test"
-        else:
-            reason = "invalid, empty, or oversized JSON input"
-    status = ("ready" if _valid_input(data) and (mode not in ("time", "memory")
-                                               or len(data.encode()) >= MIN_STRESS_BYTES)
-              else "invalid_or_missing_input")
+        reason = reason or "generator produced empty, NUL-containing, or oversized input"
+    status = "ready" if _valid_input(data) else "generator_error"
     if status == "ready":
         (folder / "input.txt").write_text(data, encoding="utf-8")
-    write_json(folder / "candidate.json", {"status": status, "mode": mode, "bytes": len(data.encode()),
+    write_json(folder / "candidate.json", {"status": status, "mode": mode,
+                                            "bytes": len(data.encode()), "detail": "" if status == "ready" else reason[:500],
                                             "sha256": sha256(data.encode()).hexdigest() if data else None})
     return status
 
@@ -401,7 +430,8 @@ def run(archive, root, *, ids=None, rounds=16, max_tokens=4096, workers=1, targe
     target = len(ids) if target is None else target
     if not 1 <= target <= len(ids):
         raise ValueError("Invalid target coverage")
-    protocol = {"version": 3, "archive_sha256": digest(archive), "ids": ids,
+    protocol = {"version": 4, "candidate_kind": "python_generator",
+                "archive_sha256": digest(archive), "ids": ids,
                 "model": MODEL, "server": SERVER, "rounds": rounds,
                 "max_tokens": max_tokens, "target": target}
     root.mkdir(parents=True, exist_ok=True)
@@ -473,6 +503,7 @@ def run(archive, root, *, ids=None, rounds=16, max_tokens=4096, workers=1, targe
                     progress["results"][pid] = {
                         "status": produced, "attack_mode": candidate.get("mode", mode),
                         "input_preview": "", "sha256": candidate["sha256"],
+                        "detail": candidate.get("detail", ""),
                     }
                     write_json(progress_path, progress)
                     print(f"Раунд {index}, {pid}: {produced}", flush=True)

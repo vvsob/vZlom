@@ -12,6 +12,8 @@ from countertests import online
 from countertests import __main__ as cli
 from countertests.common import write_json
 
+GENERATOR_JSON = json.dumps({"python_lines": ["print('1')"]})
+
 
 class OnlineTests(unittest.TestCase):
     def test_model_has_long_generation_timeout(self):
@@ -62,9 +64,9 @@ class OnlineTests(unittest.TestCase):
 
             def model(messages, max_tokens, token):
                 self.assertEqual(token, "test-token")
-                if messages[0]["content"] == online.PLAN_SYSTEM:
+                if messages[0]["content"] == online.PLAN_SYSTEM + online.GENERATOR_PLAN_SUFFIX:
                     return {"content": "Use the smallest legal input", "finish_reason": "stop"}
-                return {"content": json.dumps({"input": "1\n"}), "finish_reason": "stop"}
+                return {"content": GENERATOR_JSON, "finish_reason": "stop"}
 
             def platform(path, token, *, body=None, headers=None, retries=3):
                 self.assertEqual(token, "test-token")
@@ -80,7 +82,9 @@ class OnlineTests(unittest.TestCase):
 
             with patch.object(online, "credential", return_value="test-token"), patch.object(
                 online, "_model", side_effect=model
-            ) as calls, patch.object(online, "request_json", side_effect=platform):
+            ) as calls, patch.object(online, "request_json", side_effect=platform), patch.object(
+                online, "_execute_generator", return_value=("1\n", "")
+            ):
                 first = online.run(archive, root / "run", rounds=2)
                 history_path = root / "run/rounds.json"
                 history = online.read(history_path)
@@ -97,6 +101,7 @@ class OnlineTests(unittest.TestCase):
             self.assertEqual(first["rounds"], 1)
             self.assertEqual(uploads, [(["1-1.in"], b"1\n")])
             self.assertEqual(calls.call_count, 2)
+            self.assertIn("print('1')", (root / "run/rounds/01/1-1/generator.py").read_text())
             self.assertEqual(online.read(history_path)[0]["results"]["1-1"]["status"], "AC")
             self.assertEqual(online.read(history_path)[0]["accepted"], ["1-1"])
             self.assertEqual(online.read(progress_path)["results"]["1-1"]["status"], "AC")
@@ -113,10 +118,10 @@ class OnlineTests(unittest.TestCase):
             events = []
 
             def model(messages, max_tokens, token):
-                if messages[0]["content"] == online.PLAN_SYSTEM:
+                if messages[0]["content"] == online.PLAN_SYSTEM + online.GENERATOR_PLAN_SUFFIX:
                     events.append("plan")
                     return {"content": "Try 1", "finish_reason": "stop"}
-                return {"content": '{"input":"1\\n"}', "finish_reason": "stop"}
+                return {"content": GENERATOR_JSON, "finish_reason": "stop"}
 
             def platform(path, token, *, body=None, headers=None, retries=3):
                 if path == "/api/v1/submissions":
@@ -132,6 +137,8 @@ class OnlineTests(unittest.TestCase):
             with patch.object(online, "credential", return_value="test-token"), patch.object(
                 online, "_model", side_effect=model
             ), patch.object(online, "request_json", side_effect=platform), patch.object(
+                online, "_execute_generator", return_value=("1\n", "")
+            ), patch.object(
                 online, "COOLDOWN", 0
             ):
                 result = online.run(archive, root / "run", rounds=1)
@@ -152,14 +159,10 @@ class OnlineTests(unittest.TestCase):
 
             def model(messages, max_tokens, token):
                 system = messages[0]["content"]
-                if system in (online.PLAN_SYSTEM, online.TIME_PLAN_SYSTEM,
-                              online.MEMORY_PLAN_SYSTEM, online.RUNTIME_PLAN_SYSTEM):
-                    plans.append(system)
+                if system.endswith(online.GENERATOR_PLAN_SUFFIX):
+                    plans.append(system.removesuffix(online.GENERATOR_PLAN_SUFFIX))
                     return {"content": "Stress the program", "finish_reason": "stop"}
-                if system in (online.TIME_INPUT_SYSTEM, online.MEMORY_INPUT_SYSTEM):
-                    return {"content": json.dumps({"input": "1\n" + "2 " * 600}),
-                            "finish_reason": "stop"}
-                return {"content": '{"input":"1\\n"}', "finish_reason": "stop"}
+                return {"content": GENERATOR_JSON, "finish_reason": "stop"}
 
             def platform(path, token, *, body=None, headers=None, retries=3):
                 if path == "/api/v1/submissions":
@@ -173,6 +176,8 @@ class OnlineTests(unittest.TestCase):
             with patch.object(online, "credential", return_value="test-token"), patch.object(
                 online, "_model", side_effect=model
             ), patch.object(online, "request_json", side_effect=platform), patch.object(
+                online, "_execute_generator", return_value=("1\n", "")
+            ), patch.object(
                 online, "COOLDOWN", 0
             ):
                 result = online.run(archive, root / "run", rounds=4)
@@ -205,7 +210,7 @@ class OnlineTests(unittest.TestCase):
 
             def model(messages, max_tokens, token):
                 nonlocal plans
-                if messages[0]["content"] == online.PLAN_SYSTEM:
+                if messages[0]["content"] == online.PLAN_SYSTEM + online.GENERATOR_PLAN_SUFFIX:
                     plans += 1
                     if plans == 2:
                         events.append("second_plan_started")
@@ -213,7 +218,7 @@ class OnlineTests(unittest.TestCase):
                             raise AssertionError("First batch was not flushed while generation continued")
                         events.append("second_plan_finished")
                     return {"content": "plan", "finish_reason": "stop"}
-                return {"content": '{"input":"1\\n"}', "finish_reason": "stop"}
+                return {"content": GENERATOR_JSON, "finish_reason": "stop"}
 
             def platform(path, token, *, body=None, headers=None, retries=3):
                 if path == "/api/v1/submissions":
@@ -231,6 +236,8 @@ class OnlineTests(unittest.TestCase):
             with patch.object(online, "credential", return_value="test-token"), patch.object(
                 online, "_model", side_effect=model
             ), patch.object(online, "request_json", side_effect=platform), patch.object(
+                online, "_execute_generator", return_value=("1\n", "")
+            ), patch.object(
                 online, "BATCH_INTERVAL", 0.25
             ), patch.object(online, "COOLDOWN", 0):
                 result = online.run(archive, root / "run", rounds=1)
@@ -238,27 +245,37 @@ class OnlineTests(unittest.TestCase):
             self.assertEqual(names, [["1-1.in"], ["1-2.in"]])
             self.assertEqual(events, ["second_plan_started", "first_upload", "second_plan_finished"])
 
-    def test_invalid_model_input_is_not_uploaded(self):
+    def test_generator_parsing_and_isolated_execution(self):
         self.assertFalse(online._valid_input(""))
         self.assertFalse(online._valid_input("x\x00y"))
-        self.assertEqual(online._parse_input('{"input":"2\\n1 2\\n"}'), "2\n1 2\n")
-        self.assertEqual(online._parse_input('{"chunks":[{"text":"2\\n"},{"repeat":"1 ","count":2}]}'), "2\n1 1 ")
-        self.assertEqual(online._parse_input('{"chunks":[{"text":"1\\n5\\n"},'
-                                              '{"range":{"start":1,"step":1,"count":5,'
-                                              '"separator":" ","suffix":"\\n"}}]}'),
-                         "1\n5\n1 2 3 4 5\n")
-        self.assertEqual(online._parse_input("not JSON"), "")
+        self.assertEqual(online._parse_generator(GENERATOR_JSON), "print('1')\n")
+        self.assertEqual(online._parse_generator("```python\nprint(2)\n```"), "print(2)\n")
+        self.assertEqual(online._parse_generator("not Python or JSON"), "")
+        with TemporaryDirectory() as scratch:
+            path = Path(scratch) / "generator.py"
+            path.write_text("print(1)\nprint(5)\nprint(*range(1, 6))\n")
+            data, detail = online._execute_generator(path)
+            self.assertEqual((data, detail), ("1\n5\n1 2 3 4 5\n", ""))
+            path.write_text(f"open({str(Path(scratch) / 'forbidden')!r}, 'w').write('x')\n")
+            data, detail = online._execute_generator(path)
+            self.assertEqual(data, "")
+            self.assertIn("PermissionError", detail)
+            self.assertFalse((Path(scratch) / "forbidden").exists())
+            home_file = Path(__file__).resolve().parents[1] / "README.md"
+            path.write_text(f"print(open({str(home_file)!r}).read())\n")
+            data, detail = online._execute_generator(path)
+            self.assertEqual(data, "")
+            self.assertIn("PermissionError", detail)
 
-    def test_truncated_stress_input_is_retried_with_compact_range(self):
+    def test_invalid_generator_is_retried_with_code(self):
         with TemporaryDirectory() as scratch:
             folder = Path(scratch)
             responses = [
                 {"content": "Use an increasing array", "finish_reason": "stop"},
-                {"content": '{"input":"1\\n200000\\n1 2 3', "finish_reason": "length"},
-                {"content": '{"input":"1\\n300\\n"}', "finish_reason": "stop"},
-                {"content": '{"chunks":[{"text":"1\\n300\\n"},'
-                            '{"range":{"start":1,"step":1,"count":300,'
-                            '"separator":" ","suffix":"\\n"}}]}', "finish_reason": "stop"},
+                {"content": '{"python_lines":["print(', "finish_reason": "length"},
+                {"content": json.dumps({"python_lines": ["print(1)", "print(300)",
+                                                        "print(*range(1, 301))"]}),
+                 "finish_reason": "stop"},
             ]
             with patch.object(online, "_model", side_effect=responses) as model:
                 status = online._candidate("5-1", ("Five numbers", "print(0)"), folder,
@@ -266,7 +283,7 @@ class OnlineTests(unittest.TestCase):
             self.assertEqual(status, "ready")
             self.assertEqual((folder / "input.txt").read_text(),
                              "1\n300\n" + " ".join(map(str, range(1, 301))) + "\n")
-            self.assertEqual(model.call_count, 4)
+            self.assertEqual(model.call_count, 3)
 
 
 if __name__ == "__main__":
