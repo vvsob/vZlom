@@ -38,6 +38,7 @@ class OnlineTests(unittest.TestCase):
             root = Path(scratch)
             archive = root / "problems.zip"
             archive.write_bytes(b"archive")
+            write_json(root / "run/protocol.json", {"version": 4})
             args = cli.parser().parse_args([
                 "run", "--policy", "online", "--archive", str(archive), "--run-dir", str(root / "run"),
             ])

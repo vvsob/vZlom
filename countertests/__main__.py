@@ -53,7 +53,7 @@ def execute(args):
         except BlockingIOError:
             raise ValueError("Another process is already using this run directory") from None
         saved = common.read(root / "protocol.json") if (root / "protocol.json").is_file() else {}
-        policy = args.policy or saved.get("policy") or ("online" if saved.get("version") == 3 else "combined")
+        policy = args.policy or saved.get("policy") or ("online" if saved.get("version") in (3, 4) else "combined")
         max_tokens = args.max_tokens or saved.get("max_tokens", 4096)
         if policy in ("combined", "resource12"):
             policies = combined.POLICIES if policy == "combined" else ("resource12",)
