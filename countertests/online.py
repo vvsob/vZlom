@@ -65,8 +65,10 @@ RUNTIME_PLAN_SYSTEM = (
 INPUT_SYSTEM = (
     "Return exactly one COMPLETE legal stdin file that is likely to fail the submitted program. "
     "Return only JSON with either a string property input or a chunks array. "
-    "A chunk is {\"text\":\"literal\"} or {\"repeat\":\"literal\",\"count\":integer}; "
+    "A chunk is {\"text\":\"literal\"}, {\"repeat\":\"literal\",\"count\":integer}, "
+    "or {\"range\":{\"start\":1,\"step\":1,\"count\":200000,\"separator\":\" \",\"suffix\":\"\\n\"}}. "
     "concatenate chunks to form the exact file. Use chunks for large repetitive inputs. "
+    "Use the range chunk for arithmetic sequences; never enumerate thousands of numbers literally. "
     "Escape newlines in JSON strings. Do not return Python code, explanations, or Markdown. "
     "For a TL or ML plan, use a legal worst-case scale and construct it compactly with "
     "chunks and repeat counts when needed. Ensure declared sizes match generated data. "
@@ -184,6 +186,26 @@ def _parse_input(content):
             if size + part_size > MAX_UPLOAD:
                 return ""
             part = chunk["repeat"] * chunk["count"]
+        elif set(chunk) == {"range"} and isinstance(chunk["range"], dict):
+            spec = chunk["range"]
+            if (set(spec) - {"start", "step", "count", "separator", "suffix"}
+                    or not {"start", "step", "count"} <= set(spec)
+                    or type(spec["start"]) is not int or type(spec["step"]) is not int
+                    or type(spec["count"]) is not int or not 0 <= spec["count"] <= 1_000_000
+                    or not isinstance(spec.get("separator", " "), str)
+                    or not isinstance(spec.get("suffix", ""), str)):
+                return ""
+            separator = spec.get("separator", " ")
+            suffix = spec.get("suffix", "")
+            values = []
+            part_size = len(suffix.encode())
+            for index in range(spec["count"]):
+                value = str(spec["start"] + spec["step"] * index)
+                part_size += len(value.encode()) + (len(separator.encode()) if index else 0)
+                if size + part_size > MAX_UPLOAD:
+                    return ""
+                values.append(value)
+            part = separator.join(values) + suffix
         else:
             return ""
         size += part_size
@@ -219,11 +241,22 @@ def _candidate(pid, item, folder, max_tokens, token, previous, mode="general"):
         {"role": "system", "content": plan_system},
         {"role": "user", "content": user + feedback},
     ], max_tokens, token)["content"]
-    result = _stage(folder, "input" if mode == "general" else "input_" + mode, [
+    input_stage = "input" if mode == "general" else "input_" + mode
+    input_user = user + feedback + "\n\nYour plan\n" + plan
+    result = _stage(folder, input_stage, [
         {"role": "system", "content": input_system},
-        {"role": "user", "content": user + feedback + "\n\nYour plan\n" + plan},
+        {"role": "user", "content": input_user},
     ], max_tokens, token)
     data = _parse_input(result["content"]) if result.get("finish_reason") != "length" else ""
+    if not _valid_input(data):
+        retry_reason = ("Your previous answer was truncated. " if result.get("finish_reason") == "length"
+                        else "Your previous answer was not a complete valid JSON input. ")
+        retry = _stage(folder, input_stage + "_retry", [
+            {"role": "system", "content": input_system + " " + retry_reason +
+             "Return one complete JSON object. Use repeat or range chunks for long inputs."},
+            {"role": "user", "content": input_user},
+        ], max_tokens, token)
+        data = _parse_input(retry["content"]) if retry.get("finish_reason") != "length" else ""
     status = "ready" if _valid_input(data) else "invalid_or_missing_input"
     if status == "ready":
         (folder / "input.txt").write_text(data, encoding="utf-8")

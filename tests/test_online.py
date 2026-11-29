@@ -240,7 +240,28 @@ class OnlineTests(unittest.TestCase):
         self.assertFalse(online._valid_input("x\x00y"))
         self.assertEqual(online._parse_input('{"input":"2\\n1 2\\n"}'), "2\n1 2\n")
         self.assertEqual(online._parse_input('{"chunks":[{"text":"2\\n"},{"repeat":"1 ","count":2}]}'), "2\n1 1 ")
+        self.assertEqual(online._parse_input('{"chunks":[{"text":"1\\n5\\n"},'
+                                              '{"range":{"start":1,"step":1,"count":5,'
+                                              '"separator":" ","suffix":"\\n"}}]}'),
+                         "1\n5\n1 2 3 4 5\n")
         self.assertEqual(online._parse_input("not JSON"), "")
+
+    def test_truncated_stress_input_is_retried_with_compact_range(self):
+        with TemporaryDirectory() as scratch:
+            folder = Path(scratch)
+            responses = [
+                {"content": "Use an increasing array", "finish_reason": "stop"},
+                {"content": '{"input":"1\\n200000\\n1 2 3', "finish_reason": "length"},
+                {"content": '{"chunks":[{"text":"1\\n5\\n"},'
+                            '{"range":{"start":1,"step":1,"count":5,'
+                            '"separator":" ","suffix":"\\n"}}]}', "finish_reason": "stop"},
+            ]
+            with patch.object(online, "_model", side_effect=responses) as model:
+                status = online._candidate("5-1", ("Five numbers", "print(0)"), folder,
+                                           4096, "test-token", None, "time")
+            self.assertEqual(status, "ready")
+            self.assertEqual((folder / "input.txt").read_text(), "1\n5\n1 2 3 4 5\n")
+            self.assertEqual(model.call_count, 3)
 
 
 if __name__ == "__main__":
