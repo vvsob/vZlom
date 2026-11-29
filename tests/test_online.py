@@ -59,12 +59,19 @@ class OnlineTests(unittest.TestCase):
                 online, "_model", side_effect=model
             ) as calls, patch.object(online, "request_json", side_effect=platform):
                 first = online.run(archive, root / "run", rounds=2)
+                history_path = root / "run/rounds.json"
+                history = online.read(history_path)
+                history[0]["hacked"] = history[0].pop("accepted")
+                history[0]["results"]["1-1"]["status"] = "HACKED"
+                write_json(history_path, history)
                 second = online.run(archive, root / "run", rounds=2)
             self.assertEqual(first, second)
             self.assertEqual(first["own"], ["1-1"])
             self.assertEqual(first["rounds"], 1)
             self.assertEqual(uploads, [(["1-1.in"], b"1\n")])
             self.assertEqual(calls.call_count, 2)
+            self.assertEqual(online.read(history_path)[0]["results"]["1-1"]["status"], "AC")
+            self.assertEqual(online.read(history_path)[0]["accepted"], ["1-1"])
 
     def test_short_round_uploads_one_batch(self):
         with TemporaryDirectory() as scratch:
@@ -103,7 +110,7 @@ class OnlineTests(unittest.TestCase):
             self.assertEqual(result["own"], ["1-1"])
             self.assertEqual(events, ["plan", "plan", "upload"])
             self.assertEqual(online.read(root / "run/rounds/01/progress.json")["results"]["1-2"]["status"],
-                             "NOT_HACKED")
+                             "WA")
 
     def test_dedicated_time_and_memory_rounds(self):
         with TemporaryDirectory() as scratch:
@@ -141,6 +148,14 @@ class OnlineTests(unittest.TestCase):
             self.assertEqual(plans, [online.PLAN_SYSTEM, online.TIME_PLAN_SYSTEM,
                                      online.MEMORY_PLAN_SYSTEM])
             self.assertEqual(len(uploads), 3)
+            self.assertEqual(online.read(root / "run/rounds.json")[-1]["results"]["1-1"]["status"], "AC")
+
+    def test_platform_status_names_are_translated(self):
+        self.assertEqual(online._status("HACKED"), "AC")
+        self.assertEqual(online._status(["NOT_HACKED"]), "WA")
+        self.assertEqual(online._display_response({"results": {"1-1": "HACKED",
+                                                      "1-2": ["NOT_HACKED", "INVALID_TEST"]}}),
+                         {"results": {"1-1": "AC", "1-2": ["WA", "INVALID_TEST"]}})
 
     def test_elapsed_interval_flushes_before_next_candidate(self):
         with TemporaryDirectory() as scratch:

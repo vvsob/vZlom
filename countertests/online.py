@@ -21,6 +21,7 @@ MODEL = "Qwen/Qwen3-Coder-Next"
 MAX_UPLOAD = 15 * 1024 * 1024
 COOLDOWN = 30
 BATCH_INTERVAL = 300
+STATUS_NAMES = {"HACKED": "AC", "NOT_HACKED": "WA"}
 PLAN_SYSTEM = (
     "Find a legal input that makes this submitted program fail the stated problem. "
     "Read the stated CPU time and memory limits and maximum input sizes. Analyze this "
@@ -191,7 +192,8 @@ def _candidate(pid, item, folder, max_tokens, token, previous, mode="general"):
     user = "Problem statement\n" + statement + "\n\nSubmitted program\n" + source
     feedback = ""
     if previous:
-        feedback = "\n\nPrevious platform verdict for this submission: " + previous["status"]
+        feedback = ("\n\nPrevious countertest verdict (AC = test broke this program; "
+                    "WA = test did not break it): " + previous["status"])
         if previous.get("input_preview"):
             feedback += "\nPrevious input prefix:\n" + previous["input_preview"]
         if previous["status"] in ("INVALID_TEST", "invalid_or_missing_input"):
@@ -252,10 +254,32 @@ def _upload_batch(batch, ids, folder, token, last_submit):
 
 def _status(value):
     if isinstance(value, str):
-        return value
+        return STATUS_NAMES.get(value, value)
     if isinstance(value, list) and value and all(isinstance(item, str) for item in value):
-        return ",".join(value)
+        return ",".join(_status(item) for item in value)
     return "missing_verdict"
+
+
+def _normalize_results(records):
+    changed = False
+    for result in records.values():
+        normalized = _status(result["status"])
+        if normalized != result["status"]:
+            result["status"] = normalized
+            changed = True
+    return changed
+
+
+def _display_response(payload):
+    def convert(value):
+        if isinstance(value, str):
+            return STATUS_NAMES.get(value, value)
+        if isinstance(value, list):
+            return [convert(item) for item in value]
+        if isinstance(value, dict):
+            return {key: convert(item) for key, item in value.items()}
+        return value
+    return convert(payload)
 
 
 def _record_batch(folder, batch, receipt, verdict, progress):
@@ -323,8 +347,17 @@ def run(archive, root, *, ids=None, rounds=16, max_tokens=4096, workers=1, targe
                 "max_tokens": max_tokens, "target": target}
     root.mkdir(parents=True, exist_ok=True)
     freeze(root / "protocol.json", protocol)
-    history = read(root / "rounds.json") if (root / "rounds.json").exists() else []
-    successes = {pid for row in history for pid in row["hacked"]}
+    history_path = root / "rounds.json"
+    history = read(history_path) if history_path.exists() else []
+    history_changed = False
+    for row in history:
+        if "hacked" in row:
+            row["accepted"] = row.pop("hacked")
+            history_changed = True
+        history_changed = _normalize_results(row["results"]) or history_changed
+    if history_changed:
+        write_json(history_path, history)
+    successes = {pid for row in history for pid in row["accepted"]}
     last_submit = max((row.get("submitted_at", 0) for row in history), default=0)
     for index in range(len(history) + 1, rounds + 1):
         pending = [pid for pid in ids if pid not in successes]
@@ -336,6 +369,8 @@ def run(archive, root, *, ids=None, rounds=16, max_tokens=4096, workers=1, targe
         progress = read(progress_path) if progress_path.exists() else {
             "results": {}, "submitted": [], "submission_ids": {}, "submitted_at": 0,
         }
+        if _normalize_results(progress["results"]):
+            write_json(progress_path, progress)
         last_submit = max(last_submit, progress["submitted_at"])
         for batch in sorted((folder / "batches").glob("[0-9][0-9][0-9]")):
             receipt = read(batch / "submission.json")
@@ -385,21 +420,21 @@ def run(archive, root, *, ids=None, rounds=16, max_tokens=4096, workers=1, targe
         if ready:
             last_submit = _flush_batch(folder, ready, token, last_submit, progress)
         results = progress["results"]
-        hacked = [pid for pid in pending if results[pid]["status"] == "HACKED"]
-        successes.update(hacked)
+        accepted = [pid for pid in pending if results[pid]["status"] == "AC"]
+        successes.update(accepted)
         history.append({"round": index, "attempted": pending,
                         "submitted": progress["submitted"], "submission_ids": progress["submission_ids"],
-                        "submitted_at": progress["submitted_at"], "results": results, "hacked": hacked})
+                        "submitted_at": progress["submitted_at"], "results": results, "accepted": accepted})
         write_json(root / "rounds.json", history)
         write_json(root / "metrics.json", {"own": sorted(successes), "total": len(ids),
                                                 "rounds": len(history)})
-        print(f"Раунд {index}: {len(hacked)} новых, всего {len(successes)}/{len(ids)}", flush=True)
+        print(f"Раунд {index}: {len(accepted)} новых, всего {len(successes)}/{len(ids)}", flush=True)
     return read(root / "metrics.json") if (root / "metrics.json").exists() else {"own": [], "total": len(ids), "rounds": 0}
 
 
 def platform_status(submission_id):
-    return request_json("/api/v1/submissions/" + submission_id, credential())
+    return _display_response(request_json("/api/v1/submissions/" + submission_id, credential()))
 
 
 def platform_progress():
-    return request_json("/api/v1/progress", credential())
+    return _display_response(request_json("/api/v1/progress", credential()))
