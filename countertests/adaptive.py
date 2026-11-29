@@ -91,6 +91,78 @@ def excerpt(text, limit):
     return text[:half] + marker + text[-half:]
 
 
+def latest_attempt_feedback(folder, row):
+    """Only own observations. The counters cover distinct inputs queried by the generator."""
+    oracle = row.get("oracles", {})
+    own = row["against"].get(folder.name, {})
+    status = own.get("status", row["status"])
+    feedback = dict(round=int(folder.parent.name), status=status,
+                    inputs_requested=oracle.get("distinct_inputs", 0),
+                    inputs_valid=oracle.get("distinct_valid", 0),
+                    inputs_compared=oracle.get("distinct_compared", 0))
+    if (not feedback["inputs_compared"] and not feedback["inputs_valid"]
+            and (oracle.get("invalid_inputs", 0) or status == "invalid_input")):
+        feedback["previous_plan"] = read(folder / "plan/response.json")["content"]
+        feedback["previous_generator_response"] = read(folder / "code/response.json")["content"]
+        feedback["next_step"] = (
+            "Your previous attempt had rejected input and no completed comparison. Keep its test hypothesis. "
+            "Trace how the submitted program reads your complete serialized stdin from the first field "
+            "through the end. Correct the input construction in the interface requested for this round."
+        )
+    return feedback
+
+
+
+def attach_working_constructor(counts, previous):
+    """Describe the model's most recent generator when it reached a real comparison."""
+    response = read(previous / "code/response.json")
+    if response.get("code"):
+        counts["previous_compared_constructor"] = excerpt(response["content"], 5400)
+        counts["instruction"] = (
+            "This is your own previous constructor, which generated at least one admissible "
+            "comparison. Identify how it serialized complete legal data. Keep that knowledge "
+            "when designing the new mathematical family. Which quantities stayed fixed in the "
+            "old code and what testable relation will now vary? Design inexpensive legal inputs "
+            "on which the normally completed mathematical answers may differ."
+        )
+
+
+def last_accepted_example(folder, row):
+    """One actual final AC, with excerpts explicitly distinguished from the full input."""
+    own = row.get("against", {}).get(folder.name, {})
+    if row.get("status") != "judged" or own.get("status") != "AC":
+        return None
+    raw = (folder / "input.txt").read_bytes()
+    from hashlib import sha256
+    if sha256(raw).hexdigest() != row.get("input_sha256"):
+        raise ValueError("Last accepted input disagrees with its recorded hash")
+    return dict(previous_plan=excerpt(read(folder / "plan/response.json")["content"], 1800),
+                input_bytes=len(raw), stdin_excerpt=excerpt(raw.decode(), 1400),
+                reference_stdout_prefix=row["reference"], submission_stdout_prefix=own["output"],
+                instruction="These are the observations on ONE final accepted input. Explain why the two "
+                            "outputs agreed here and identify what mathematical condition your next actual "
+                            "input must change. Check that your new construction attains that condition.")
+
+
+def execution_feedback(folder, row):
+    """Report measured evidence for one origin, excluding other targets and reference diagnostics."""
+    own = row["against"].get(folder.name, {})
+    status = own.get("status", row["status"])
+    oracle = row.get("oracles", {})
+    feedback = dict(round=int(folder.parent.name), status=status,
+                    distinct_inputs=oracle.get("distinct_inputs", 0), program_runs=oracle.get("runs", {}),
+                    disagreements=oracle.get("disagreements", 0))
+    if status.startswith("generator_") and status != "generator_invalid_input":
+        feedback["diagnostic"] = excerpt(row.get("detail", ""), 1400)
+    if status == "inconsistent":
+        feedback.update(first_status=own.get("first_status"), repeat_status=own.get("repeat_status"))
+    if status == "no_code":
+        response = read(folder / "code/response.json")
+        feedback.update(diagnostic="The code response could not be decoded into the required generator.",
+                        code_finish_reason=response.get("finish_reason"))
+    return feedback
+
+
 def context(pid, previous, index, previous_choices):
     if previous is None:
         return dict(action="construct", mode=ACTIONS["construct"][0], search_round=index)
@@ -104,9 +176,7 @@ def context(pid, previous, index, previous_choices):
     last = previous_choices[pid]
     observation = dict(status=status, distinct_requested_inputs=distinct, program_runs=runs,
                        disagreements=oracle.get("disagreements", 0))
-    # Only the generator's and input validator's own diagnostics are eligible. Even
-    # when a reference run fails we do not include its diagnostic or any stderr.
-    if status.startswith("generator_") or status == "invalid_input":
+    if status.startswith("generator_") and status != "generator_invalid_input":
         observation["diagnostic"] = excerpt(row.get("detail", ""), 450)
     response = read(folder / "code/response.json")
     observation["code_finish_reason"] = response.get("finish_reason")

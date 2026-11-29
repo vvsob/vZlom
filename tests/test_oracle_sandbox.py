@@ -59,7 +59,7 @@ class OracleSandboxTests(unittest.TestCase):
             raise OracleError("invalid_input", "incorrect line count")
         code = (
             "try: run_reference('bad')\n"
-            "except OracleError as e: assert e.kind == 'invalid_input' and e.detail == 'incorrect line count'\n"
+            "except OracleError as e: assert e.kind == 'invalid_input' and e.detail == '' and str(e) == 'invalid_input'\n"
             "try: agrees('second')\n"
             "except OracleError as e: assert e.kind == 'query_limit'\n"
             "print(1)"

@@ -33,6 +33,8 @@ class Task:
     memory: int
     reference: sandbox.Program
     submissions: dict
+    checker: object = checks
+    normal_outputs_only: bool = False
 
     def run(self, program, data):
         return sandbox.run(program, data, self.seconds, self.memory, contest_limits=True, python_site=True)
@@ -41,6 +43,8 @@ class Task:
 def error_detail(exc):
     if isinstance(exc, sandbox.SandboxError) and exc.kind == "isolation":
         raise exc
+    if getattr(exc, "kind", None) == "generator_runtime":
+        return str(exc)[-1400:]
     return str(exc)[:650]
 
 
@@ -94,9 +98,11 @@ def run_target(task, program, data, context, expected):
         output = task.run(program, data)
     except sandbox.SandboxError as exc:
         status = {"timeout": "TL", "memory": "ML", "runtime": "RE"}.get(exc.kind, "runtime_" + exc.kind)
+        if status in {"TL", "ML", "RE"} and getattr(task, "normal_outputs_only", False) is True:
+            return {"status": "no_answer"}
         return {"status": status, "detail": error_detail(exc)}
     try:
-        correct = checks.normalize(task.number, context, output) == expected
+        correct = getattr(task, "checker", checks).matches(task.number, context, output, expected)
     except ValueError:
         correct = False
     return {"status": "AC" if correct else "WA", "output": output[:350]}
@@ -104,14 +110,14 @@ def run_target(task, program, data, context, expected):
 
 def compare(task, data, targets=None):
     try:
-        ctx = checks.validate(task.number, data)
-    except ValueError as exc:
-        return {"status": "invalid_input", "detail": str(exc)}
-    except checks.UnsupportedCheck as exc:
-        return {"status": "outside_checker", "detail": str(exc)}
+        ctx = getattr(task, "checker", checks).validate(task.number, data)
+    except ValueError:
+        return {"status": "invalid_input"}
+    except checks.UnsupportedCheck:
+        return {"status": "outside_checker"}
     try:
         output = task.run(task.reference, data)
-        expected = checks.normalize(task.number, ctx, output)
+        expected = getattr(task, "checker", checks).normalize(task.number, ctx, output)
     except (ValueError, sandbox.SandboxError) as exc:
         return {"status": "reference_error", "detail": error_detail(exc)}
     results = {}
@@ -161,7 +167,8 @@ def score_origin(folder, task, cache, *, own_only=False, budget=None, strict=Non
                     strict.record(folder.name, h, "AC", folder / "code/response.json")
                 if trace_hashes:
                     accepted.add(h)
-        pair = ProgramPair(task, folder.name, max_runs=budget["max_runs"], on_accept=on_accept)
+        pair = ProgramPair(task, folder.name, max_runs=budget["max_runs"], on_accept=on_accept,
+                           checker=getattr(task, "checker", checks))
         try:
             result_run = run_with_oracles(code, cache, pair, max_queries=budget["max_queries"],
                                           wall_seconds=budget["wall_seconds"])
@@ -210,6 +217,8 @@ def score(archive: Path, run_dir: Path, jobs: int = 2, *, own_only=False, strict
             with ZipFile(archive) as source:
                 try:
                     task = load_task(source, number, origins, cache / "programs", own_only=own_only)
+                    if protocol.get("normal_outputs_only"):
+                        task.normal_outputs_only = True
                 except checks.UnsupportedCheck as exc:
                     task = {"status": "outside_checker", "detail": str(exc)}
                 except sandbox.SandboxError as exc:
@@ -275,11 +284,15 @@ def finish_transfers(archive, root, selected, target_ids, jobs, strict=None):
         if todo and row["status"] == "judged":
             missing[number][pid] = todo
     if missing:
+        protocol_path = Path(root) / "protocol.json"
+        output_only = protocol_path.exists() and read(protocol_path).get("normal_outputs_only", False)
         with TemporaryDirectory(prefix="countertests-transfer-") as tmp:
             def score_group(group):
                 number, pending = group
                 with ZipFile(archive) as source:
                     task = load_task(source, number, pending, Path(tmp))
+                    if output_only:
+                        task.normal_outputs_only = True
                 for pid, siblings in pending.items():
                     folder, row = selected[pid]
                     raw = (folder / "input.txt").read_bytes()

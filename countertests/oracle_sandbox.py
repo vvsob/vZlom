@@ -29,7 +29,9 @@ _ERROR = b"@countertests-error@"
 class OracleError(Exception):
     """A bounded callback failure or an error in the generator/transport."""
     def __init__(self, kind, detail, *, queries=0, calls=None):
-        super().__init__(f"{kind}: {detail}")
+        if kind == "invalid_input":
+            detail = ""
+        super().__init__(f"{kind}: {detail}" if detail else kind)
         self.kind = kind
         self.detail = detail
         self.queries = queries
@@ -55,7 +57,9 @@ random.seed(0)
 
 class OracleError(Exception):
     def __init__(self, kind, detail):
-        super().__init__(f"{kind}: {detail}")
+        if kind == "invalid_input":
+            detail = ""
+        super().__init__(f"{kind}: {detail}" if detail else kind)
         self.kind, self.detail = kind, detail
 
 def _cpu_deadline(_signum, _frame):
@@ -69,7 +73,7 @@ def _ask(kind, data):
         raise OracleError("oracle_input", "expected a complete input string")
     raw = data.encode("utf-8")
     if len(raw) > _max_bytes:
-        raise OracleError("oracle_size", "input exceeds the byte limit")
+        raise OracleError("invalid_input", "")
     if _query_count >= _max_queries:
         raise OracleError("query_limit", "oracle query budget exhausted")
     _query_count += 1
@@ -193,7 +197,7 @@ def _exchange(proc, callback, max_queries, deadline, calls):
                 except (ValueError, TypeError, RecursionError) as exc:
                     raise OracleError("oracle_protocol", "invalid oracle request frame") from exc
                 if len(raw) > _MAX_BYTES:
-                    raise OracleError("oracle_size", "oracle input exceeds the byte limit")
+                    raise OracleError("invalid_input", "")
                 traffic += len(raw)
                 if traffic > _MAX_TRAFFIC:
                     raise OracleError("oracle_size", "aggregate oracle traffic limit reached")
@@ -222,7 +226,7 @@ def _exchange(proc, callback, max_queries, deadline, calls):
         raise OracleError("isolation", "sandbox failed to initialize: " + diagnostics.decode(errors="replace")[:350])
     if failure is not None:
         raise failure
-    return diagnostics.decode(errors="replace")[-650:]
+    return diagnostics.decode(errors="replace")[-1400:]
 
 
 def run_with_oracles(source, workdir, callback, max_queries=64, *, wall_seconds=None):

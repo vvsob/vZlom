@@ -196,3 +196,7 @@ def normalize(task, context, output):
     if task in (1, 2, 4, 5, 6, 8):
         return integers(output, 2 if task == 1 else 1, -10**30, 10**30)
     raise UnsupportedCheck(f"no checker for task {task}")
+
+
+def matches(task, context, output, expected):
+    return normalize(task, context, output) == expected

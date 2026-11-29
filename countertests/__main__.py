@@ -27,6 +27,14 @@ def parser():
             p.add_argument("--max-tokens", type=positive)
             p.add_argument("--workers", type=positive, default=3, help="параллельные запросы к модели")
         if name == "run":
+            p.add_argument("--math-portfolio", action="store_true",
+                           help="пакетная coverage16 с фиксированной очередью математических стратегий с раунда 7")
+            p.add_argument("--batch-instances", action="store_true",
+                           help="со второго раунда coverage16 объединять допустимые примеры по грамматике задачи")
+            p.add_argument("--stdin-plan", action="store_true",
+                           help="в coverage16 со второго раунда планировать полный stdin для вызова оракула")
+            p.add_argument("--latest-attempt-feedback", action="store_true",
+                           help="для coverage16 передавать счётчики последней попытки и проверять сериализацию при отказе")
             p.add_argument("--completion-cache", nargs="+", type=Path, metavar="RUN",
                            help="использовать сохранённые ответы на точные запросы для портфельного прогона")
             p.add_argument("--rounds", type=positive, choices=range(1, rounds.MAX_ROUNDS + 1), metavar="1..16",
@@ -82,6 +90,25 @@ def execute(args):
                             target_ids=[p for p in cases if p.split("-")[0] in tasks],
                             strategy=generation.PROTOCOL, model=generation.MODEL,
                             endpoint=generation.ENDPOINT, max_tokens=max_tokens)
+            if saved.get("math_portfolio") or getattr(args, "math_portfolio", False):
+                if policy != "coverage16":
+                    raise ValueError("Математическая очередь используется в coverage16")
+                protocol.update(math_portfolio=True, batch_inputs_from_round=2, stdin_plan=True,
+                                latest_attempt_feedback=True, normal_outputs_only=True)
+            if saved.get("batch_inputs_from_round") or getattr(args, "batch_instances", False):
+                if policy != "coverage16":
+                    raise ValueError("Пакетная генерация используется в coverage16")
+                protocol["batch_inputs_from_round"] = 2
+            if saved.get("stdin_plan") or getattr(args, "stdin_plan", False):
+                if policy != "coverage16":
+                    raise ValueError("План полного stdin используется в coverage16")
+                protocol["stdin_plan"] = True
+            if saved.get("latest_attempt_feedback") or getattr(args, "latest_attempt_feedback", False):
+                if policy != "coverage16":
+                    raise ValueError("Последняя попытка используется экспериментом coverage16")
+                protocol["latest_attempt_feedback"] = True
+            if saved.get("retry_diagnostics"):
+                protocol["retry_diagnostics"] = True
             if policy != "default":
                 protocol["policy"] = policy
             if strict_enabled:

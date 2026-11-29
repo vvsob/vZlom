@@ -53,6 +53,18 @@ def _credential():
     return key
 
 
+def public_retry_context(value):
+    """Also redact diagnostics in retry contexts frozen by older runs."""
+    if isinstance(value, list):
+        return [public_retry_context(item) for item in value]
+    if not isinstance(value, dict):
+        return value
+    hidden = {"invalid_input_reasons"}
+    if value.get("status") in {"invalid_input", "generator_invalid_input", "outside_checker"} or value.get("invalid_input_reasons"):
+        hidden.update(("detail", "diagnostic"))
+    return {key: public_retry_context(item) for key, item in value.items() if key not in hidden}
+
+
 def _payload(statement, source, max_tokens, plan=None, retry=None):
     if retry and "grammar_round" in retry:
         from . import grammar
@@ -71,7 +83,7 @@ def _payload(statement, source, max_tokens, plan=None, retry=None):
     user = "Problem statement\n" + statement + "\n\nSubmitted program\n" + source
     if plan is None:
         instruction = PLAN_INSTRUCTION
-        if retry:
+        if retry and "instruction" in retry:
             instruction += " " + retry["instruction"]
             user += "\n\nYour earlier plan for this submission\n" + retry["plan"]
             user += "\n\nLocal execution status\n" + json.dumps(retry["observation"])
@@ -112,8 +124,8 @@ def _decode(content):
     return ""
 
 
-def _post(payload, key):
-    request = Request(ENDPOINT, data=json.dumps(payload).encode("utf-8"),
+def _post(payload, key, *, endpoint=None):
+    request = Request(endpoint or ENDPOINT, data=json.dumps(payload).encode("utf-8"),
                       headers={"Authorization": "Bearer " + key, "Content-Type": "application/json"},
                       method="POST")
     with build_opener(ProxyHandler({}), _NoRedirect()).open(request, timeout=240) as response:
@@ -140,7 +152,18 @@ def _code_from(content, payload, mode):
     return _decode(content)
 
 
-def _generate_one(directory, payload, key, stop, text_mode, code_mode=None):
+def _decoded_response(content, payload, mode, verbatim_tail):
+    code = _code_from(content, payload, mode)
+    if code or not verbatim_tail or not mode or "response_format" in payload:
+        return code
+    openings = list(re.finditer(r"(?im)^ {0,3}```(?:python3?|py)[ \t]*\r?\n", content))
+    if not openings:
+        return ""
+    tail = content[openings[-1].end():]
+    return _code_from(tail, payload, mode) if "```" not in tail else ""
+
+
+def _generate_one(directory, payload, key, stop, text_mode, code_mode=None, verbatim_tail=False):
     structured = "response_format" in payload
     text_file = directory / "request-text.json"
     for attempt in range(4):
@@ -184,7 +207,7 @@ def _generate_one(directory, payload, key, stop, text_mode, code_mode=None):
         except (KeyError, IndexError, TypeError, ValueError):
             stop.set()
             raise RuntimeError(f"Unexpected team API completion for {directory}") from None
-        code = _code_from(content, payload, code_mode) if structured or code_mode else ""
+        code = _decoded_response(content, payload, code_mode, verbatim_tail) if structured or code_mode else ""
         result = dict(content=content, code=code, model=MODEL,
                       finish_reason=choice.get("finish_reason"), usage=raw.get("usage"), id=raw.get("id"),
                       request_file=request_file)
@@ -195,11 +218,12 @@ def _generate_one(directory, payload, key, stop, text_mode, code_mode=None):
 
 
 def generate(archive: Path, run_dir: Path, ids: list[str], max_tokens: int = DEFAULT_MAX_TOKENS, workers: int = 4,
-             retries=None, completion_cache=None):
+             retries=None, completion_cache=None, items=None, verbatim_tail=False):
     """Request one independently written generator per submission."""
     if max_tokens < 1 or workers < 1:
         raise ValueError("Token and worker limits must be positive")
-    items = load_inputs(archive)
+    if items is None:
+        items = load_inputs(archive)
     if len(ids) != len(set(ids)) or any(pid not in items for pid in ids):
         raise ValueError("Submission IDs must be distinct and present in the archive")
     stop, text_mode = Event(), Event()
@@ -209,18 +233,142 @@ def generate(archive: Path, run_dir: Path, ids: list[str], max_tokens: int = DEF
             directory = run_dir / pid / stage
             directory.mkdir(parents=True, exist_ok=True)
             plan = read(run_dir / pid / "plan/response.json")["content"] if stage == "code" else None
-            retry = retries[pid] if retries else None
+            retry = public_retry_context(retries[pid]) if retries else None
             mode = None
             if stage == "code" and retry and "search_round" in retry:
                 mode = retry.get("mode") or search.mode_at(retry["search_round"])
             payload = _payload(*items[pid], max_tokens, plan, retry)
+            if stage == "plan" and retry and "latest_execution" in retry:
+                payload["messages"][-1]["content"] += (
+                    "\n\nMost recent execution for this submission\n" + json.dumps(retry["latest_execution"])
+                )
+            if stage == "plan" and retry and retry.get("stdin_plan"):
+                payload["messages"][-1]["content"] += (
+                    "\n\nBegin your plan with a short stdin contract derived from this statement and "
+                    "the submitted reader. Describe the fields in their read order, including any "
+                    "outer structure, dependent lengths and repetition. For one legal candidate of "
+                    "your own choosing, write the exact complete stdin string passed in ONE oracle "
+                    "call, with explicit line breaks, and trace its consumption through end of input. "
+                    "State how the requested generator interface returns that entire string. "
+                    "Then plan how to test the mathematical output against the reference."
+                )
+            if retry and retry.get("batch_instances"):
+                payload["messages"][0]["content"] += (
+                    " Test mathematical output differences on legal inputs where both programs complete normally."
+                )
+                payload["messages"][-1]["content"] += (
+                    "\n\nUse the full input grammar to cover many different mathematical instances per "
+                    "comparison. If the specification permits independent cases, requests, or repeated "
+                    "operations in one file, construct diverse legal batches, deriving all counts and "
+                    "global bounds from the constructed objects. Vary allowed outer multiplicities and "
+                    "positions independently across files as well as the inner data. Keep each batch "
+                    "economical to evaluate and retain a focused candidate for your strongest hypothesis. "
+                    "For single-instance grammars vary legal structures between calls. Each emitted value "
+                    "must already be a complete input to the given program."
+                )
+            if retry and retry.get("semantic_correction"):
+                payload["messages"][0]["content"] += (
+                    " This experiment tests mathematical outputs on legal inputs where both programs finish normally."
+                )
+                if stage == "plan":
+                    payload["messages"][-1]["content"] += (
+                        "\n\nWork as a code reviewer. Quote a short expression, condition or output operation "
+                        "from the actual program that you would correct, and give your own minimally revised "
+                        "mathematical rule. Derive when the two rules return different results and trace "
+                        "both on a realizable input. Specify the measurable relation your constructor "
+                        "must attain. If the rules agree on that input, revise your hypothesis."
+                    )
+                else:
+                    payload["messages"][-1]["content"] += (
+                        "\n\nImplement the distinguishing construction in your own plan. Ensure the actual "
+                        "constructed values attain its necessary relations. Return a concise complete module "
+                        "in the requested interface. Generate repetitive data algorithmically."
+                    )
+            if retry and retry.get("inverse_construction"):
+                payload["messages"][0]["content"] += (
+                    " Check the numerical or combinatorial answer on inexpensive admissible instances "
+                    "for which both solutions finish normally."
+                )
+                if stage == "plan":
+                    payload["messages"][-1]["content"] += (
+                        "\n\nDerive the intended mathematical answer independently. Work backwards: choose "
+                        "a relation between intermediate values that would separate the submitted rule "
+                        "from the intended rule. Treat the relation as a constraint to solve when "
+                        "constructing inputs. Describe how to compute the values again on the constructed "
+                        "object, and how to vary it while preserving that relation. If the construction "
+                        "fails your own check, select another. Prioritize a small executable construction."
+                    )
+                else:
+                    payload["messages"][-1]["content"] += (
+                        "\n\nImplement your own inverse construction with cheap bounded calculations. "
+                        "Use the requested interface, emitting complete admissible files. Prefer "
+                        "candidates that attain the condition derived in your plan."
+                    )
+            if retry and retry.get("related_cases"):
+                payload["messages"][0]["content"] += (
+                    " Test the mathematical answers of normally terminating runs on economical legal inputs."
+                )
+                payload["messages"][-1]["content"] += (
+                    "\n\nDerive from the specification a transformation of admissible mathematical objects "
+                    "that preserves the answer or changes it in a provable way. Choose small base objects "
+                    "with known answers and construct many related objects, varying their representation "
+                    "and structure. Favor transformations under which the submitted computation makes a "
+                    "different decision. Direct the existing generator interface to emit your actual "
+                    "complete admissible files so the real checker can judge the answers."
+                )
+            if retry and retry.get("reference_guidance"):
+                payload["messages"][0]["content"] += (
+                    " Investigate mathematical outputs on small admissible cases with normally completing programs."
+                )
+                payload["messages"][-1]["content"] += (
+                    "\n\nUse the actual reference answer as a measurement during construction when the "
+                    "interface permits oracle calls. Choose a compact legal base and a meaningful variation. "
+                    "First arrange to test the exact candidate you analyzed. Use observed mathematical answers "
+                    "on your own legal probes to choose the next variation, especially where the reference "
+                    "changes its decision. Work within the oracle allowance, reserving calls for the driver. "
+                    "Choose inexpensive transformations and test a range of genuinely different outcomes. "
+                    "Where the interface precludes oracle calls, implement the corresponding cheap mathematical "
+                    "check locally and let the driver verify it. Your hypothesis and all inputs are your own."
+                )
+            if retry and retry.get("multiple_families"):
+                payload["messages"][0]["content"] += (
+                    " Compare only mathematical results on inexpensive admissible examples."
+                )
+                payload["messages"][-1]["content"] += (
+                    "\n\nBuild a small portfolio WITHIN this generator. Select three mathematically "
+                    "independent hypotheses about the answer. For each, identify the critical variable "
+                    "and give a compact realizable family. Spend the first few generated examples cycling "
+                    "through all three families, then vary that family's critical variable. Use a family "
+                    "selector in the requested interface or mix the three in legal batches. Share one "
+                    "serializer and common helpers. Check that each family appears in the actual first "
+                    "few candidates even when the driver starts at an extreme parameter. Keep all three "
+                    "implementations short enough to finish the module."
+                )
+            if retry and retry.get("ranked_domain"):
+                payload["messages"][0]["content"] += (
+                    " Investigate ordinary numerical or combinatorial answers on compact, admissible instances."
+                )
+                payload["messages"][-1]["content"] += (
+                    "\n\nFrom the statement choose a small structured domain of legal mathematical objects. "
+                    "Give a deterministic way to enumerate that domain by integer rank with little duplication. "
+                    "Keep the essential mathematical relation even at the smallest scale. Where legal, place "
+                    "whole consecutive blocks of different ranks into one file so every object in a small "
+                    "stratum is tested before moving on. Include structurally distinct strata at intermediate "
+                    "scales. Implement the enumeration lazily in the requested interface and share one serializer."
+                )
+            if stage == "code" and retry and retry.get("compact_source"):
+                payload["messages"][0]["content"] += (
+                    " Put the executable functions first. Emit only the requested source in its required "
+                    "format, without explanatory comments, docstrings or a restatement of the plan. "
+                    "Construct repeated objects using expressions and loops. Finish the module and stop."
+                )
             freeze(directory / "request.json", payload)
             res = directory / "response.json"
             if res.exists():
                 saved = read(res)
                 if (saved.get("model") != MODEL or not isinstance(saved.get("content"), str)
                         or (stage == "plan" and not saved["content"].strip())
-                        or (stage == "code" and saved.get("code") != _code_from(saved["content"], payload, mode))):
+                        or (stage == "code" and saved.get("code") != _decoded_response(saved["content"], payload, mode, verbatim_tail))):
                     raise ValueError(f"Invalid cached response at {res}")
                 if saved.get("request_file") == "request-text.json":
                     text_mode.set()
@@ -238,7 +386,7 @@ def generate(archive: Path, run_dir: Path, ids: list[str], max_tokens: int = DEF
                 freeze(directory / request_name, actual)
                 content = response["content"]
                 write_json(res, dict(model=MODEL, content=content,
-                                     code=_code_from(content, payload, mode) if stage == "code" else "",
+                                     code=_decoded_response(content, payload, mode, verbatim_tail) if stage == "code" else "",
                                      finish_reason=response.get("finish_reason"), id=response.get("id"),
                                      usage=None, cached_usage=response.get("cached_usage") or response.get("usage"),
                                      cached_from=str(source), request_file=request_name))
@@ -247,7 +395,10 @@ def generate(archive: Path, run_dir: Path, ids: list[str], max_tokens: int = DEF
 
             def send(pair):
                 directory, request, mode = pair
-                _generate_one(directory, request, key, stop, text_mode, mode)
+                if verbatim_tail:
+                    _generate_one(directory, request, key, stop, text_mode, mode, verbatim_tail=True)
+                else:
+                    _generate_one(directory, request, key, stop, text_mode, mode)
 
             send(pending[0])
             with ThreadPoolExecutor(max_workers=workers) as pool:

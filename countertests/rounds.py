@@ -7,6 +7,11 @@ from .search_prompts import SEARCH_STRATEGIES
 PORTFOLIO = ("search", "default", "adaptive")
 MAX_ROUNDS = 16
 DEFAULT_ROUNDS = MAX_ROUNDS
+MATH_PORTFOLIO = (
+    "semantic_correction", "inverse_construction", "working_constructor", "related_cases",
+    "reference_guidance", "semantic_correction", "accepted_example_feedback", "related_cases",
+    "reference_guidance", "inverse_construction",
+)
 COMPOSITE_POLICIES = ("portfolio", "fast16", "fast16draw", "diverse16", "cascade16", "sprint16", "coverage16", "balanced16", "mix16", "grammar16")
 GRAMMAR16 = (
     ("quickcheck", 1), ("adaptive", 1), ("grammar", 1), ("coverage", 1),
@@ -169,7 +174,28 @@ def round_setup(protocol, ids, previous, index):
         current["oracle_budget"] = families.WIDE_BUDGET
     if lane == "adaptive":
         current["adaptive_choices"] = adaptive.choices(retries)
+    if protocol.get("batch_inputs_from_round") and index >= protocol["batch_inputs_from_round"]:
+        for context in retries.values():
+            context["batch_instances"] = True
+    if protocol.get("stdin_plan") and index > 1:
+        for context in retries.values():
+            context["stdin_plan"] = True
     return current, retries
+
+
+def apply_math_portfolio(context, index, origin):
+    """Set the fixed suffix strategy using only the preceding attempt of this origin."""
+    method = MATH_PORTFOLIO[index - 7]
+    context["compact_source"] = True
+    if method == "working_constructor":
+        if context["latest_execution"]["inputs_compared"]:
+            adaptive.attach_working_constructor(context["latest_execution"], origin)
+    elif method == "accepted_example_feedback":
+        example = adaptive.last_accepted_example(origin, read(origin / "verdict.json"))
+        if example is not None:
+            context["latest_execution"]["accepted_example"] = example
+    else:
+        context[method] = True
 
 
 def first_round(archive, root, protocol, workers):
@@ -269,10 +295,28 @@ def evaluate(archive, root, protocol, *, workers=None, jobs=2, max_rounds=DEFAUL
                     raise ValueError("Incompatible frozen strict round")
             else:
                 current, retries = round_setup(protocol, pending, previous_by_lane.get(lane), index)
+                if protocol.get("latest_attempt_feedback") and index > 1:
+                    retries = retries or {}
+                    for pid in pending:
+                        origin = round_dir(root, index - 1) / pid
+                        context = retries.get(pid) or {}
+                        context["latest_execution"] = adaptive.latest_attempt_feedback(origin, read(origin / "verdict.json"))
+                        if protocol.get("math_portfolio") and index >= 7:
+                            apply_math_portfolio(context, index, origin)
+                        retries[pid] = context
+                elif protocol.get("retry_diagnostics") and selected:
+                    retries = retries or {}
+                    for pid in pending:
+                        if pid in selected:
+                            context = retries.get(pid) or {}
+                            context["latest_execution"] = adaptive.execution_feedback(*selected[pid])
+                            retries[pid] = context
                 if verifier:
                     freeze(context_file, retries)
             freeze(frozen, current)
             options = {"completion_cache": completion_cache} if completion_cache else {}
+            if protocol.get("math_portfolio") and index >= 7:
+                options["verbatim_tail"] = True
             generation.generate(archive, folder, pending, protocol["max_tokens"], workers, retries=retries, **options)
         # A separate offline judge may have scored a partially generated round.
         scored = (folder / "metrics.json").exists() and all(

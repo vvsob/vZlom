@@ -7,7 +7,8 @@ from .oracle_sandbox import OracleError
 
 
 class ProgramPair:
-    def __init__(self, task, pid, max_runs=64, on_accept=None):
+    def __init__(self, task, pid, max_runs=64, on_accept=None, checker=checks):
+        self.checker = checker
         self.task = task
         self.submission = task.submissions[pid]
         self.on_accept = on_accept
@@ -15,7 +16,12 @@ class ProgramPair:
         self.runs = Counter()
         self.calls = Counter()
         self.inputs = set()
+        self.validated = set()
+        self.compared = set()
         self.disagreements = set()
+        self.invalid_inputs = 0
+        self.first_compared = None
+        self.largest_compared = None
         self.cache = {}
         self.cache_bytes = 0
 
@@ -49,14 +55,16 @@ class ProgramPair:
             raise OracleError("request", "unknown operation or input type")
         raw = data.encode()
         if len(raw) > 8 * 1024**2:
-            raise OracleError("invalid_input", "input exceeds the byte limit")
+            raise OracleError("invalid_input", "")
         digest = sha256(raw).hexdigest()
         self.calls[kind] += 1
         self.inputs.add(digest)
         try:
-            ctx = checks.validate(self.task.number, data)
+            ctx = self.checker.validate(self.task.number, data)
         except (ValueError, IndexError, checks.UnsupportedCheck):
-            raise OracleError("invalid_input", "input does not pass the task checker") from None
+            self.invalid_inputs += 1
+            raise OracleError("invalid_input", "") from None
+        self.validated.add(digest)
         if kind != "compare":
             stdout, error = self._run(kind, data, digest)
             if error:
@@ -66,19 +74,26 @@ class ProgramPair:
         if error:
             raise OracleError("reference_error", "no usable reference answer")
         try:
-            expected = checks.normalize(self.task.number, ctx, reference)
+            expected = self.checker.normalize(self.task.number, ctx, reference)
         except (ValueError, IndexError, checks.UnsupportedCheck):
             raise OracleError("reference_error", "invalid reference answer") from None
         submitted, error = self._run("submission", data, digest)
+        if error and getattr(self.task, "normal_outputs_only", False) is True:
+            raise OracleError("no_answer", "no comparable output")
         if error and error not in ("timeout", "memory", "runtime"):
             raise OracleError("submission_" + error, "submission did not return a comparable answer")
+        if self.largest_compared is None or len(raw) > self.largest_compared["bytes"]:
+            self.largest_compared = dict(bytes=len(raw), lines=len(data.strip().splitlines()), sha256=digest)
+            if self.first_compared is None:
+                self.first_compared = self.largest_compared
         if error:
             matches = False
         else:
             try:
-                matches = checks.normalize(self.task.number, ctx, submitted) == expected
+                matches = self.checker.matches(self.task.number, ctx, submitted, expected)
             except (ValueError, IndexError):
                 matches = False
+        self.compared.add(digest)
         if not matches:
             self.disagreements.add(digest)
         elif self.on_accept is not None:
@@ -87,4 +102,7 @@ class ProgramPair:
 
     def summary(self):
         return dict(calls=dict(self.calls), runs=dict(self.runs), distinct_inputs=len(self.inputs),
-                    disagreements=len(self.disagreements), max_runs=self.max_runs)
+                    disagreements=len(self.disagreements), max_runs=self.max_runs,
+                    first_compared=self.first_compared, largest_compared=self.largest_compared,
+                    invalid_inputs=self.invalid_inputs, distinct_valid=len(self.validated),
+                    distinct_compared=len(self.compared))

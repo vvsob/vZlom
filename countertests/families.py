@@ -66,7 +66,7 @@ def select_case(candidates, *, scan_limit=256, byte_budget=None):
         except OracleError as exc:
             if exc.kind in ("budget", "query_limit"):
                 break
-            if exc.kind in ("invalid_input", "reference_error"):
+            if exc.kind in ("invalid_input", "reference_error", "no_answer"):
                 continue
             raise
         if not matches:
