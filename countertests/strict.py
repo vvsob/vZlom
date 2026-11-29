@@ -62,8 +62,9 @@ class StrictOwn:
     def cold_replay(self, folder, pid, data, expected, receipt):
         with TemporaryDirectory(prefix="countertests-strict-own-") as scratch, ZipFile(self.archive) as archive:
             task = judge.load_task(archive, judge.id_key(pid)[0], [pid], Path(scratch), own_only=True)
-            context = checks.validate(task.number, data)
-            answer = checks.normalize(task.number, context, task.run(task.reference, data))
+            checker = getattr(task, "checker", checks)
+            context = checker.validate(task.number, data)
+            answer = checker.normalize(task.number, context, task.run(task.reference, data))
             program = task.submissions[pid]
             if isinstance(program, dict):
                 raise ValueError(f"Submission unavailable at cold replay for {pid}")

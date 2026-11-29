@@ -8,13 +8,13 @@ import re
 from tempfile import TemporaryDirectory
 from zipfile import ZipFile
 
-from . import checks, families, sandbox
+from . import checks, families, problems1_checks, sandbox
 from .common import digest, read, read_protocol, write_json
 
 
 SUCCESS = {"WA", "RE", "TL", "ML"}
 SUBMISSION_ID = re.compile(r"([1-9][0-9]*)-([1-9][0-9]*)")
-LIMITS = re.compile(r"этапа:\s*([\d.,]+)\s+секунд\w*\s+CPU,\s*(\d+)\s+МиБ", re.I)
+LIMITS = re.compile(r"(?:этапа|соревнования):\s*([\d.,]+)\s+секунд\w*\s+CPU,\s*(\d+)\s+МиБ", re.I)
 SAMPLE = re.compile(
     r"\*\*Ввод\*\*\s*```[^\n]*\n(.*?)\n```\s*\*\*Вывод\*\*\s*```[^\n]*\n(.*?)\n```", re.S
 )
@@ -74,14 +74,16 @@ def load_task(archive, number, origins, cache, *, own_only=False):
         return sandbox.prepare(archive.read(name).decode(), LANGUAGES[Path(name).suffix], cache)
 
     task = Task(number, float(limits[1].replace(",", ".")), int(limits[2]), prepare(reference_id), {})
+    if problems1_checks.TITLES.get(number) in statement.splitlines():
+        task.checker = problems1_checks
     samples = SAMPLE.findall(statement)
     if not samples:
         raise checks.UnsupportedCheck("no recognized statement samples")
     for sample, answer in samples:
         data = sample + "\n"
-        ctx = checks.validate(number, data)
+        ctx = task.checker.validate(number, data)
         actual = task.run(task.reference, data)
-        if checks.normalize(number, ctx, actual) != checks.normalize(number, ctx, answer):
+        if task.checker.normalize(number, ctx, actual) != task.checker.normalize(number, ctx, answer):
             raise ValueError(f"reference does not pass a published sample of task {number}")
     for pid in entries:
         if pid == reference_id or (own_only and pid not in origins):

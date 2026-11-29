@@ -25,7 +25,8 @@ def parser():
     run.add_argument("--archive", required=True, type=Path)
     run.add_argument("--run-dir", required=True, type=Path)
     run.add_argument("--ids", nargs="+", help="submission IDs; by default all archive submissions")
-    run.add_argument("--rounds", type=positive, default=16)
+    run.add_argument("--policy", choices=["resource12"], help="локальная проверка генераторов resource12")
+    run.add_argument("--rounds", type=positive)
     run.add_argument("--max-tokens", type=positive, default=4096)
     run.add_argument("--workers", type=positive, default=1)
     run.add_argument("--target-own", type=positive)
@@ -50,9 +51,16 @@ def execute(args):
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             raise ValueError("Another process is already using this run directory") from None
+        if args.policy == "resource12":
+            from . import resource12
+            metrics = resource12.run(archive, root, ids=args.ids, rounds=args.rounds or 12,
+                                     workers=args.workers, max_tokens=args.max_tokens, target=args.target_own)
+            print(f"Подтверждено локально: {len(metrics['own'])}/{metrics['total']}.")
+            print(root / "metrics.json")
+            return
         while True:
             try:
-                metrics = online.run(archive, root, ids=args.ids, rounds=args.rounds,
+                metrics = online.run(archive, root, ids=args.ids, rounds=args.rounds or 16,
                                      max_tokens=args.max_tokens, workers=args.workers,
                                      target=args.target_own)
                 break

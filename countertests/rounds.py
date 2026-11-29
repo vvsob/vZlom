@@ -7,12 +7,42 @@ from .search_prompts import SEARCH_STRATEGIES
 PORTFOLIO = ("search", "default", "adaptive")
 MAX_ROUNDS = 16
 DEFAULT_ROUNDS = MAX_ROUNDS
+CYCLE_PHASES = {
+    "wa-re": "Seek a legal input on which the submission gives a wrong answer (WA) or a runtime error (RE).",
+    "tl-ml": "Seek a legal input on which the submission exceeds the time (TL) or memory (ML) limit "
+             "while the reference finishes within both limits.",
+    "review": "Reconsider your hypotheses using your plans and the measured results of the preceding "
+              "WA/RE and TL/ML attempts. Choose a revised hypothesis and test it on a legal input.",
+}
+CYCLE_SCHEDULE = tuple((phase, cycle) for cycle in range(1, 5) for phase in CYCLE_PHASES)
 MATH_PORTFOLIO = (
     "semantic_correction", "inverse_construction", "working_constructor", "related_cases",
     "reference_guidance", "semantic_correction", "accepted_example_feedback", "related_cases",
     "reference_guidance", "inverse_construction",
 )
-COMPOSITE_POLICIES = ("portfolio", "fast16", "fast16draw", "diverse16", "cascade16", "sprint16", "coverage16", "balanced16", "mix16", "grammar16")
+RESOURCE_STRATEGIES = (
+    "First derive a maximum-cardinality legal input directly from the input specification. Use the "
+    "cheapest valid representation of each item when constrained by a shared budget. Build it in "
+    "time proportional to the emitted data. The generator does not need to compute the correct output.",
+    "Audit your previous maximum-size constructor against the input grammar and the measured results. "
+    "Repair any serialization or validity failure in the complete function. If the previous family "
+    "was legal, choose another family at full cardinality that increases peak live memory.",
+    "Target time spent on repeated work. Distinguish one-time setup from work that grows with the "
+    "input. Choose independently variable dimensions and test their joint feasible extremes.",
+    "Use a construction that satisfies every input constraint by design. Check the actual "
+    "serialized candidate with your own inexpensive postconditions before handing it to the runner.",
+    "Compare several structurally different families at equal size. Read the submission to choose "
+    "which properties change its resource use. Use the seed to select genuinely different families.",
+    "Use the measured outcomes to identify an untested resource hypothesis. Choose and implement "
+    "a different admissible workload; validate both its construction and its intended scale.",
+)
+RESOURCE_POLICIES = {"resource6": 6, "resource12": 12}
+CYCLE_SCHEDULES = {
+    "cycle12": CYCLE_SCHEDULE,
+    **{name: tuple(("tl-ml", attempt) for attempt in range(1, count + 1))
+       for name, count in RESOURCE_POLICIES.items()},
+}
+COMPOSITE_POLICIES = (*CYCLE_SCHEDULES, "portfolio", "fast16", "fast16draw", "diverse16", "cascade16", "sprint16", "coverage16", "balanced16", "mix16", "grammar16")
 GRAMMAR16 = (
     ("quickcheck", 1), ("adaptive", 1), ("grammar", 1), ("coverage", 1),
     ("grammar", 2), ("diverse", 1), ("grammar", 3), ("explore", 1),
@@ -113,6 +143,8 @@ def contexts(ids, previous, index, policy):
 
 
 def policy_at(policy, index):
+    if policy in CYCLE_SCHEDULES:
+        return CYCLE_SCHEDULES[policy][index - 1]
     if policy == "grammar16":
         return GRAMMAR16[index - 1]
     if policy in ("balanced16", "mix16"):
@@ -137,6 +169,36 @@ def round_setup(protocol, ids, previous, index):
     current = dict(protocol, ids=ids)
     if protocol.get("policy") in COMPOSITE_POLICIES:
         current.update(policy=lane, lane=lane, lane_round=attempt)
+    if protocol.get("policy") in CYCLE_SCHEDULES:
+        resource_search = protocol["policy"] in RESOURCE_POLICIES
+        retries = {}
+        for pid in ids:
+            feedback = []
+            for folder in (previous or {}).get(pid, []):
+                row = read(folder / "verdict.json")
+                evidence = adaptive.execution_feedback(folder, row)
+                evidence["plan"] = adaptive.excerpt(read(folder / "plan/response.json")["content"], 1800)
+                if resource_search:
+                    for key in ("first_compared", "largest_compared"):
+                        size = row.get("oracles", {}).get(key)
+                        if size:
+                            evidence[key] = {field: size[field] for field in ("bytes", "lines")}
+                    evidence["generator_excerpt"] = adaptive.excerpt(read(folder / "code/response.json")["content"], 4800)
+                    if row.get("preview"):
+                        evidence["emitted_input_prefix"] = row["preview"][:300]
+                feedback.append(evidence)
+            instruction = CYCLE_PHASES[lane]
+            if resource_search:
+                phase = (attempt - 1) % len(RESOURCE_STRATEGIES)
+                instruction += " " + RESOURCE_STRATEGIES[phase]
+            mode = "iterator"
+            if resource_search:
+                mode = "max-count" if phase < 2 else "parameterized"
+            retries[pid] = dict(cycle_instruction=instruction, attempt_feedback=feedback,
+                                search_round=index, mode=mode)
+            if resource_search:
+                retries[pid]["coder_feedback"] = True
+        return current, retries
     if protocol.get("policy") in ("diverse16", "coverage16", "grammar16"):
         current["trace_probe_hashes"] = True
     if lane in ("diverse", "explore", "quickcheck", "coverage", "grammar") or (protocol.get("policy") in ("fast16", "diverse16", "fast16draw", "coverage16", "grammar16") and lane == "adaptive"):
@@ -205,18 +267,34 @@ def first_round(archive, root, protocol, workers):
     generation.generate(archive, folder, protocol["ids"], protocol["max_tokens"], workers, retries=retries)
 
 
-def evaluate(archive, root, protocol, *, workers=None, jobs=2, max_rounds=DEFAULT_ROUNDS, target=None, completion_cache=None):
+def round_limit(policy):
+    return len(CYCLE_SCHEDULES[policy]) if policy in CYCLE_SCHEDULES else MAX_ROUNDS
+
+
+def evaluate(archive, root, protocol, *, workers=None, jobs=2, max_rounds=None, target=None, completion_cache=None):
     """With workers, generate and verify; without workers, replay all existing rounds offline."""
-    if workers is not None and not 1 <= max_rounds <= MAX_ROUNDS:
-        raise ValueError(f"Допустимо от 1 до {MAX_ROUNDS} раундов генерации")
+    policy = protocol.get("policy")
+    limit = round_limit(policy)
+    if max_rounds is None:
+        max_rounds = limit
+    if workers is not None and not 1 <= max_rounds <= limit:
+        raise ValueError(f"Допустимо от 1 до {limit} раундов генерации")
     ids = protocol["ids"]
     target = len(ids) if target is None else target
     if target > len(ids):
         raise ValueError("Целевое покрытие превышает число выбранных посылок")
-    policy = protocol.get("policy")
     search_policy = policy == "search"
     if workers is not None:
-        if policy in COMPOSITE_POLICIES:
+        if policy in CYCLE_SCHEDULES:
+            schedule = CYCLE_SCHEDULES[policy]
+            design = dict(policy=policy, schedule=[list(step) for step in schedule],
+                          instructions={phase: CYCLE_PHASES[phase] for phase, _ in schedule},
+                          constructor_contract=search.RESOURCE_CONTRACT if policy in RESOURCE_POLICIES else search.CYCLE_CONTRACT,
+                          completion_caches=[str(r) for r in completion_cache.roots] if completion_cache else [])
+            if policy in RESOURCE_POLICIES:
+                design["resource_strategies"] = list(RESOURCE_STRATEGIES)
+                design["first_constructor_contract"] = search.CONTRACT["max-count"]
+        elif policy in COMPOSITE_POLICIES:
             design = dict(policy=policy, lanes=list(PORTFOLIO),
                           planning_modes=list(PLANNING_MODES), repair=REPAIR,
                           search_modes=[list(pair) for pair in search.SCHEDULE], contracts=search.CONTRACT,
@@ -294,7 +372,12 @@ def evaluate(archive, root, protocol, *, workers=None, jobs=2, max_rounds=DEFAUL
                 if current["archive_sha256"] != protocol["archive_sha256"] or current["ids"] != pending:
                     raise ValueError("Incompatible frozen strict round")
             else:
-                current, retries = round_setup(protocol, pending, previous_by_lane.get(lane), index)
+                previous = previous_by_lane.get(lane)
+                if policy in CYCLE_SCHEDULES:
+                    depth = 2 if lane == "review" else 1
+                    previous = {pid: [round_dir(root, r["round"]) / pid for r in history[-depth:]
+                                      if pid in r["attempted"]] for pid in pending}
+                current, retries = round_setup(protocol, pending, previous, index)
                 if protocol.get("latest_attempt_feedback") and index > 1:
                     retries = retries or {}
                     for pid in pending:
@@ -304,7 +387,7 @@ def evaluate(archive, root, protocol, *, workers=None, jobs=2, max_rounds=DEFAUL
                         if protocol.get("math_portfolio") and index >= 7:
                             apply_math_portfolio(context, index, origin)
                         retries[pid] = context
-                elif protocol.get("retry_diagnostics") and selected:
+                elif policy not in CYCLE_SCHEDULES and protocol.get("retry_diagnostics") and selected:
                     retries = retries or {}
                     for pid in pending:
                         if pid in selected:
@@ -339,6 +422,13 @@ def evaluate(archive, root, protocol, *, workers=None, jobs=2, max_rounds=DEFAUL
             if verdict["against"].get(pid, {}).get("status") in judge.SUCCESS:
                 successes.add(pid)
                 won.append(pid)
+                if policy == "resource12":
+                    first = root / "first-confirmed" / (pid + ".json")
+                    if not first.exists():
+                        from datetime import datetime, timezone
+                        write_json(first, dict(id=pid, round=index, status=verdict["against"][pid]["status"],
+                                               sha256=verdict["input_sha256"],
+                                               confirmed_at=datetime.now(timezone.utc).isoformat()))
         if verifier:
             judge.save_metrics(folder, {pid: read(folder / pid / "verdict.json") for pid in current["ids"]},
                                pooled_complete=False)
