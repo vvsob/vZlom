@@ -1,6 +1,6 @@
 """Generate countertests and use the contest platform as the only judge."""
 
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
 from hashlib import sha256
 import json
 import os
@@ -11,7 +11,7 @@ import time
 from urllib.error import HTTPError, URLError
 from urllib.request import HTTPSHandler, Request, build_opener
 from uuid import uuid4
-from zipfile import ZIP_STORED, ZipFile
+from zipfile import ZIP_DEFLATED, ZipFile
 
 from .common import digest, freeze, load_inputs, read, write_json
 
@@ -20,9 +20,16 @@ SERVER = "https://hack-contest.hse-hack-club.ru"
 MODEL = "Qwen/Qwen3-Coder-Next"
 MAX_UPLOAD = 15 * 1024 * 1024
 COOLDOWN = 30
+BATCH_INTERVAL = 300
 PLAN_SYSTEM = (
     "Find a legal input that makes this submitted program fail the stated problem. "
-    "Develop one concrete hypothesis, trace a small candidate, and give a concise plan. "
+    "Read the stated CPU time and memory limits and maximum input sizes. Analyze this "
+    "program's worst-case time complexity and peak memory, including language/runtime overhead. "
+    "Consider TL (time limit) and ML (memory limit) as well as wrong answers and crashes. "
+    "When a legal adversarial input can plausibly exceed either limit, prefer that attack: "
+    "identify the expensive code path, choose a valid scale and input pattern, and estimate "
+    "its time or memory. Otherwise choose a concrete correctness bug. "
+    "State the intended failure mode and exact input construction in a concise plan. "
     "You cannot run either program or ask a local judge."
 )
 INPUT_SYSTEM = (
@@ -31,7 +38,9 @@ INPUT_SYSTEM = (
     "A chunk is {\"text\":\"literal\"} or {\"repeat\":\"literal\",\"count\":integer}; "
     "concatenate chunks to form the exact file. Use chunks for large repetitive inputs. "
     "Escape newlines in JSON strings. Do not return Python code, explanations, or Markdown. "
-    "The completed input must respect every stated bound. "
+    "For a TL or ML plan, use a legal worst-case scale and construct it compactly with "
+    "chunks and repeat counts when needed. Ensure declared sizes match generated data. "
+    "The completed input must respect every stated bound and fit within 15 MiB. "
     "No local program execution or oracle is available."
 )
 
@@ -102,10 +111,14 @@ def _stage(folder, name, messages, max_tokens, token):
     stage = folder / name
     stage.mkdir(parents=True, exist_ok=True)
     payload = {"model": MODEL, "temperature": 0.6, "max_tokens": max_tokens, "messages": messages}
-    freeze(stage / "request.json", payload)
+    request = stage / "request.json"
+    if request.exists():
+        payload = read(request)
+    else:
+        freeze(request, payload)
     response = stage / "response.json"
     if not response.is_file():
-        write_json(response, _model(messages, max_tokens, token))
+        write_json(response, _model(payload["messages"], payload["max_tokens"], token))
     return read(response)
 
 
@@ -161,6 +174,12 @@ def _candidate(pid, item, folder, max_tokens, token, previous):
         feedback = "\n\nPrevious platform verdict for this submission: " + previous["status"]
         if previous.get("input_preview"):
             feedback += "\nPrevious input prefix:\n" + previous["input_preview"]
+        if previous["status"] in ("NOT_HACKED", "TIME_LIMIT_EXCEEDED", "MEMORY_LIMIT_EXCEEDED"):
+            feedback += ("\nThis attempt should focus on TL or ML: derive the largest legal "
+                         "adversarial case for the submitted algorithm and use compact chunks "
+                         "to express it. If performance is safe, identify a different bug.")
+        elif previous["status"] in ("INVALID_TEST", "invalid_or_missing_input"):
+            feedback += "\nFirst correct the input format and all constraints."
         feedback += "\nChoose a meaningfully different hypothesis or input."
     plan = _stage(folder, "plan", [
         {"role": "system", "content": PLAN_SYSTEM},
@@ -179,33 +198,81 @@ def _candidate(pid, item, folder, max_tokens, token, previous):
     return status
 
 
-def _upload(round_dir, ids, token, last_submit):
-    archive = round_dir / "submission.zip"
-    with ZipFile(archive, "w", compression=ZIP_STORED) as output:
-        for pid in ids:
-            output.write(round_dir / pid / "input.txt", pid + ".in")
-    if archive.stat().st_size > MAX_UPLOAD:
-        raise ValueError("Round ZIP exceeds platform's 15 MiB upload limit")
-    receipt_path = round_dir / "submission.json"
-    receipt = read(receipt_path) if receipt_path.exists() else {"idempotency_key": str(uuid4())}
+def _upload_batch(batch, ids, folder, token, last_submit):
+    batch.mkdir(parents=True, exist_ok=True)
+    receipt_path = batch / "submission.json"
+    receipt = read(receipt_path) if receipt_path.exists() else {
+        "idempotency_key": str(uuid4()), "ids": ids,
+    }
+    if receipt["ids"] != ids:
+        raise ValueError(f"Batch membership changed: {batch}")
     write_json(receipt_path, receipt)
+    archive = batch / "submission.zip"
+    if not archive.exists():
+        with ZipFile(archive, "w", ZIP_DEFLATED) as zip_file:
+            for pid in ids:
+                data = (folder / pid / "input.txt").read_bytes()
+                if len(data) > MAX_UPLOAD:
+                    raise ValueError(f"Input exceeds platform's 15 MiB upload limit: {pid}")
+                zip_file.writestr(pid + ".in", data)
+    if archive.stat().st_size > MAX_UPLOAD:
+        raise ValueError("Batch exceeds platform's 15 MiB upload limit")
     if "submission_id" not in receipt:
         pause = COOLDOWN - (time.time() - last_submit)
         if pause > 0:
             time.sleep(pause)
         response = request_json("/api/v1/submissions", token, body=archive.read_bytes(),
                                 headers={"Content-Type": "application/octet-stream",
-                                         "X-Filename": archive.name,
+                                         "X-Filename": "submission.zip",
                                          "Idempotency-Key": receipt["idempotency_key"]})
         receipt.update(response=response, submission_id=response["submission_id"], submitted_at=time.time())
         write_json(receipt_path, receipt)
     return receipt
 
 
-def _wait_verdict(round_dir, receipt, token):
-    path = round_dir / "verdict.json"
+def _status(value):
+    if isinstance(value, str):
+        return value
+    if isinstance(value, list) and value and all(isinstance(item, str) for item in value):
+        return ",".join(value)
+    return "missing_verdict"
+
+
+def _record_batch(folder, batch, receipt, verdict, progress):
+    for pid in receipt["ids"]:
+        candidate_dir = folder / pid
+        candidate = read(candidate_dir / "candidate.json")
+        progress["results"][pid] = {
+            "status": _status(verdict.get("results", {}).get(pid)),
+            "input_preview": (candidate_dir / "input.txt").read_text()[:200],
+            "sha256": candidate["sha256"],
+        }
+        if pid not in progress["submitted"]:
+            progress["submitted"].append(pid)
+        progress["submission_ids"][pid] = receipt["submission_id"]
+    progress["submitted_at"] = max(progress["submitted_at"], receipt["submitted_at"])
+    write_json(folder / "progress.json", progress)
+    print(f"Батч {batch.name}: " + ", ".join(
+        f"{pid}={progress['results'][pid]['status']}" for pid in receipt["ids"]), flush=True)
+
+
+def _flush_batch(folder, ids, token, last_submit, progress):
+    batches = folder / "batches"
+    number = 1 + max((int(path.name) for path in batches.glob("[0-9][0-9][0-9]")), default=0)
+    batch = batches / f"{number:03d}"
+    receipt = _upload_batch(batch, ids, folder, token, last_submit)
+    verdict = _wait_verdict(batch, receipt, token)
+    _record_batch(folder, batch, receipt, verdict, progress)
+    return receipt["submitted_at"]
+
+
+def _wait_verdict(folder, receipt, token):
+    path = folder / "verdict.json"
     if path.exists():
-        return read(path)
+        result = read(path)
+        if result.get("state") != "DONE":
+            raise RuntimeError(f"Platform submission {receipt['submission_id']} failed")
+        return result
     deadline = time.monotonic() + 600
     while time.monotonic() < deadline:
         result = request_json("/api/v1/submissions/" + receipt["submission_id"], token)
@@ -220,7 +287,7 @@ def _wait_verdict(round_dir, receipt, token):
 
 
 def run(archive, root, *, ids=None, rounds=16, max_tokens=4096, workers=1, target=None):
-    if not 1 <= rounds <= 16 or max_tokens < 1 or workers < 1:
+    if not 1 <= rounds <= 16 or max_tokens < 1 or workers != 1:
         raise ValueError("Invalid round, token or worker limit")
     token = credential()
     items = load_inputs(archive)
@@ -244,32 +311,62 @@ def run(archive, root, *, ids=None, rounds=16, max_tokens=4096, workers=1, targe
             break
         folder = root / "rounds" / f"{index:02d}"
         folder.mkdir(parents=True, exist_ok=True)
-        def generate(pid):
-            prior = next((row["results"][pid] for row in reversed(history)
-                          if pid in row["results"]), None)
-            return pid, _candidate(pid, items[pid], folder / pid, max_tokens, token, prior)
-        with ThreadPoolExecutor(max_workers=workers) as pool:
-            produced = dict(pool.map(generate, pending))
-        ready = [pid for pid in pending if produced[pid] == "ready"]
-        verdict = {}
-        submitted_at = 0
+        progress_path = folder / "progress.json"
+        progress = read(progress_path) if progress_path.exists() else {
+            "results": {}, "submitted": [], "submission_ids": {}, "submitted_at": 0,
+        }
+        last_submit = max(last_submit, progress["submitted_at"])
+        for batch in sorted((folder / "batches").glob("[0-9][0-9][0-9]")):
+            receipt = read(batch / "submission.json")
+            receipt = _upload_batch(batch, receipt["ids"], folder, token, last_submit)
+            last_submit = max(last_submit, receipt["submitted_at"])
+            verdict = _wait_verdict(batch, receipt, token)
+            _record_batch(folder, batch, receipt, verdict, progress)
+        ready = [pid for pid in pending if pid not in progress["results"]
+                 and (folder / pid / "candidate.json").exists()
+                 and read(folder / pid / "candidate.json")["status"] == "ready"]
         if ready:
-            receipt = _upload(folder, ready, token, last_submit)
-            submitted_at = receipt["submitted_at"]
-            last_submit = submitted_at
-            verdict = _wait_verdict(folder, receipt, token).get("results", {})
-        results = {}
-        for pid in pending:
-            status = str(verdict.get(pid, produced[pid]))
-            candidate = read(folder / pid / "candidate.json")
-            preview = (folder / pid / "input.txt").read_text()[:200] if produced[pid] == "ready" else ""
-            results[pid] = {"status": status, "input_preview": preview,
-                            "sha256": candidate["sha256"]}
+            last_submit = _flush_batch(folder, ready, token, last_submit, progress)
+            ready = []
+        deadline = time.monotonic() + BATCH_INTERVAL
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            for pid in pending:
+                if pid in progress["results"]:
+                    continue
+                candidate_dir = folder / pid
+                prior = next((row["results"][pid] for row in reversed(history)
+                              if pid in row["results"]), None)
+                future = executor.submit(_candidate, pid, items[pid], candidate_dir,
+                                         max_tokens, token, prior)
+                try:
+                    produced = future.result(timeout=max(0, deadline - time.monotonic()))
+                except FutureTimeout:
+                    if ready:
+                        last_submit = _flush_batch(folder, ready, token, last_submit, progress)
+                        ready = []
+                        deadline = time.monotonic() + BATCH_INTERVAL
+                    produced = future.result()
+                if produced == "ready":
+                    ready.append(pid)
+                else:
+                    candidate = read(candidate_dir / "candidate.json")
+                    progress["results"][pid] = {
+                        "status": produced, "input_preview": "", "sha256": candidate["sha256"],
+                    }
+                    write_json(progress_path, progress)
+                    print(f"Раунд {index}, {pid}: {produced}", flush=True)
+                if time.monotonic() >= deadline and ready:
+                    last_submit = _flush_batch(folder, ready, token, last_submit, progress)
+                    ready = []
+                    deadline = time.monotonic() + BATCH_INTERVAL
+        if ready:
+            last_submit = _flush_batch(folder, ready, token, last_submit, progress)
+        results = progress["results"]
         hacked = [pid for pid in pending if results[pid]["status"] == "HACKED"]
         successes.update(hacked)
-        history.append({"round": index, "attempted": pending, "submitted": ready,
-                        "submission_id": receipt["submission_id"] if ready else None,
-                        "submitted_at": submitted_at, "results": results, "hacked": hacked})
+        history.append({"round": index, "attempted": pending,
+                        "submitted": progress["submitted"], "submission_ids": progress["submission_ids"],
+                        "submitted_at": progress["submitted_at"], "results": results, "hacked": hacked})
         write_json(root / "rounds.json", history)
         write_json(root / "metrics.json", {"own": sorted(successes), "total": len(ids),
                                                 "rounds": len(history)})

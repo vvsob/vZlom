@@ -3,14 +3,30 @@
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Event
 import unittest
 from unittest.mock import patch
 from zipfile import ZipFile
 
 from countertests import online
+from countertests.common import write_json
 
 
 class OnlineTests(unittest.TestCase):
+    def test_interrupted_stage_reuses_original_request(self):
+        with TemporaryDirectory() as scratch:
+            folder = Path(scratch)
+            old_messages = [{"role": "system", "content": "old plan"}]
+            write_json(folder / "plan/request.json", {
+                "model": online.MODEL, "temperature": 0.6,
+                "max_tokens": 100, "messages": old_messages,
+            })
+            with patch.object(online, "_model", return_value={"content": "saved plan"}) as model:
+                result = online._stage(folder, "plan", [{"role": "system", "content": "new plan"}],
+                                       200, "test-token")
+            self.assertEqual(result["content"], "saved plan")
+            model.assert_called_once_with(old_messages, 100, "test-token")
+
     def test_round_upload_and_resume(self):
         with TemporaryDirectory() as scratch:
             root = Path(scratch)
@@ -49,6 +65,94 @@ class OnlineTests(unittest.TestCase):
             self.assertEqual(first["rounds"], 1)
             self.assertEqual(uploads, [(["1-1.in"], b"1\n")])
             self.assertEqual(calls.call_count, 2)
+
+    def test_short_round_uploads_one_batch(self):
+        with TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            archive = root / "problems.zip"
+            with ZipFile(archive, "w") as source:
+                source.writestr("1/statement.md", "# Test\nPrint one number")
+                source.writestr("1/1-correct.py", "print(1)")
+                source.writestr("1/1-1.py", "print(0)")
+                source.writestr("1/1-2.py", "print(0)")
+            events = []
+
+            def model(messages, max_tokens, token):
+                if messages[0]["content"] == online.PLAN_SYSTEM:
+                    events.append("plan")
+                    return {"content": "Try 1", "finish_reason": "stop"}
+                return {"content": '{"input":"1\\n"}', "finish_reason": "stop"}
+
+            def platform(path, token, *, body=None, headers=None, retries=3):
+                if path == "/api/v1/submissions":
+                    events.append("upload")
+                    uploaded = root / "uploaded.zip"
+                    uploaded.write_bytes(body)
+                    with ZipFile(uploaded) as z:
+                        self.assertEqual(z.namelist(), ["1-1.in", "1-2.in"])
+                    return {"submission_id": "abc"}
+                return {"state": "DONE", "submission_id": "abc",
+                        "results": {"1-1": "HACKED", "1-2": ["NOT_HACKED"]}}
+
+            with patch.object(online, "credential", return_value="test-token"), patch.object(
+                online, "_model", side_effect=model
+            ), patch.object(online, "request_json", side_effect=platform), patch.object(
+                online, "COOLDOWN", 0
+            ):
+                result = online.run(archive, root / "run", rounds=1)
+            self.assertEqual(result["own"], ["1-1"])
+            self.assertEqual(events, ["plan", "plan", "upload"])
+            self.assertEqual(online.read(root / "run/rounds/01/progress.json")["results"]["1-2"]["status"],
+                             "NOT_HACKED")
+
+    def test_elapsed_interval_flushes_before_next_candidate(self):
+        with TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            archive = root / "problems.zip"
+            with ZipFile(archive, "w") as source:
+                source.writestr("1/statement.md", "# Test\nPrint one number")
+                source.writestr("1/1-correct.py", "print(1)")
+                source.writestr("1/1-1.py", "print(0)")
+                source.writestr("1/1-2.py", "print(0)")
+            names = []
+            events = []
+            release_second_plan = Event()
+            plans = 0
+
+            def model(messages, max_tokens, token):
+                nonlocal plans
+                if messages[0]["content"] == online.PLAN_SYSTEM:
+                    plans += 1
+                    if plans == 2:
+                        events.append("second_plan_started")
+                        if not release_second_plan.wait(2):
+                            raise AssertionError("First batch was not flushed while generation continued")
+                        events.append("second_plan_finished")
+                    return {"content": "plan", "finish_reason": "stop"}
+                return {"content": '{"input":"1\\n"}', "finish_reason": "stop"}
+
+            def platform(path, token, *, body=None, headers=None, retries=3):
+                if path == "/api/v1/submissions":
+                    uploaded = root / "uploaded.zip"
+                    uploaded.write_bytes(body)
+                    with ZipFile(uploaded) as z:
+                        names.append(z.namelist())
+                    if len(names) == 1:
+                        events.append("first_upload")
+                        release_second_plan.set()
+                    return {"submission_id": str(len(names))}
+                pid = names[int(path.rsplit("/", 1)[-1]) - 1][0][:-3]
+                return {"state": "DONE", "results": {pid: "HACKED"}}
+
+            with patch.object(online, "credential", return_value="test-token"), patch.object(
+                online, "_model", side_effect=model
+            ), patch.object(online, "request_json", side_effect=platform), patch.object(
+                online, "BATCH_INTERVAL", 0.25
+            ), patch.object(online, "COOLDOWN", 0):
+                result = online.run(archive, root / "run", rounds=1)
+            self.assertEqual(result["own"], ["1-1", "1-2"])
+            self.assertEqual(names, [["1-1.in"], ["1-2.in"]])
+            self.assertEqual(events, ["second_plan_started", "first_upload", "second_plan_finished"])
 
     def test_invalid_model_input_is_not_uploaded(self):
         self.assertFalse(online._valid_input(""))
