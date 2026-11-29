@@ -105,6 +105,43 @@ class OnlineTests(unittest.TestCase):
             self.assertEqual(online.read(root / "run/rounds/01/progress.json")["results"]["1-2"]["status"],
                              "NOT_HACKED")
 
+    def test_dedicated_time_and_memory_rounds(self):
+        with TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            archive = root / "problems.zip"
+            with ZipFile(archive, "w") as source:
+                source.writestr("1/statement.md", "Time limit 2 seconds, memory limit 256 MiB")
+                source.writestr("1/1-1.py", "print(0)")
+            plans = []
+            uploads = []
+
+            def model(messages, max_tokens, token):
+                system = messages[0]["content"]
+                if system in (online.PLAN_SYSTEM, online.TIME_PLAN_SYSTEM, online.MEMORY_PLAN_SYSTEM):
+                    plans.append(system)
+                    return {"content": "Stress the program", "finish_reason": "stop"}
+                return {"content": '{"input":"1\\n"}', "finish_reason": "stop"}
+
+            def platform(path, token, *, body=None, headers=None, retries=3):
+                if path == "/api/v1/submissions":
+                    uploads.append(body)
+                    return {"submission_id": str(len(uploads))}
+                number = int(path.rsplit("/", 1)[-1])
+                return {"state": "DONE", "results": {
+                    "1-1": "HACKED" if number == 3 else ["NOT_HACKED"],
+                }}
+
+            with patch.object(online, "credential", return_value="test-token"), patch.object(
+                online, "_model", side_effect=model
+            ), patch.object(online, "request_json", side_effect=platform), patch.object(
+                online, "COOLDOWN", 0
+            ):
+                result = online.run(archive, root / "run", rounds=3)
+            self.assertEqual(result["own"], ["1-1"])
+            self.assertEqual(plans, [online.PLAN_SYSTEM, online.TIME_PLAN_SYSTEM,
+                                     online.MEMORY_PLAN_SYSTEM])
+            self.assertEqual(len(uploads), 3)
+
     def test_elapsed_interval_flushes_before_next_candidate(self):
         with TemporaryDirectory() as scratch:
             root = Path(scratch)

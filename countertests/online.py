@@ -32,6 +32,24 @@ PLAN_SYSTEM = (
     "State the intended failure mode and exact input construction in a concise plan. "
     "You cannot run either program or ask a local judge."
 )
+TIME_PLAN_SYSTEM = (
+    "This attempt targets TL: exceeding the stated CPU time limit. Do not pursue "
+    "wrong-answer or crash hypotheses. Read the exact time limit and input bounds. "
+    "Analyze the submitted program's worst-case runtime, including repeated work and "
+    "language overhead. Construct a legal input that maximizes its expensive path. "
+    "Estimate the operation count and explain why this particular pattern may exceed "
+    "the limit. If TL seems unlikely, still give the strongest legal time stress case. "
+    "You cannot run the program or use a local judge."
+)
+MEMORY_PLAN_SYSTEM = (
+    "This attempt targets ML: exceeding the stated memory limit. Do not pursue "
+    "wrong-answer or crash hypotheses. Read the exact memory limit and input bounds. "
+    "Analyze peak allocations, container overhead, recursion, temporary copies, and "
+    "language runtime memory. Construct a legal input that maximizes peak resident "
+    "memory. Estimate the total memory and explain why this pattern may exceed the "
+    "limit. If ML seems unlikely, still give the strongest legal memory stress case. "
+    "You cannot run the program or use a local judge."
+)
 INPUT_SYSTEM = (
     "Return exactly one COMPLETE legal stdin file that is likely to fail the submitted program. "
     "Return only JSON with either a string property input or a chunks array. "
@@ -43,6 +61,8 @@ INPUT_SYSTEM = (
     "The completed input must respect every stated bound and fit within 15 MiB. "
     "No local program execution or oracle is available."
 )
+TIME_INPUT_SYSTEM = INPUT_SYSTEM + " This attempt must implement the time stress plan, not a small correctness example."
+MEMORY_INPUT_SYSTEM = INPUT_SYSTEM + " This attempt must implement the memory stress plan, not a small correctness example."
 
 
 def credential():
@@ -166,7 +186,7 @@ def _valid_input(data):
     return True
 
 
-def _candidate(pid, item, folder, max_tokens, token, previous):
+def _candidate(pid, item, folder, max_tokens, token, previous, mode="general"):
     statement, source = item
     user = "Problem statement\n" + statement + "\n\nSubmitted program\n" + source
     feedback = ""
@@ -174,26 +194,26 @@ def _candidate(pid, item, folder, max_tokens, token, previous):
         feedback = "\n\nPrevious platform verdict for this submission: " + previous["status"]
         if previous.get("input_preview"):
             feedback += "\nPrevious input prefix:\n" + previous["input_preview"]
-        if previous["status"] in ("NOT_HACKED", "TIME_LIMIT_EXCEEDED", "MEMORY_LIMIT_EXCEEDED"):
-            feedback += ("\nThis attempt should focus on TL or ML: derive the largest legal "
-                         "adversarial case for the submitted algorithm and use compact chunks "
-                         "to express it. If performance is safe, identify a different bug.")
-        elif previous["status"] in ("INVALID_TEST", "invalid_or_missing_input"):
+        if previous["status"] in ("INVALID_TEST", "invalid_or_missing_input"):
             feedback += "\nFirst correct the input format and all constraints."
         feedback += "\nChoose a meaningfully different hypothesis or input."
-    plan = _stage(folder, "plan", [
-        {"role": "system", "content": PLAN_SYSTEM},
+    plan_system = {"general": PLAN_SYSTEM, "time": TIME_PLAN_SYSTEM,
+                   "memory": MEMORY_PLAN_SYSTEM}[mode]
+    input_system = {"general": INPUT_SYSTEM, "time": TIME_INPUT_SYSTEM,
+                    "memory": MEMORY_INPUT_SYSTEM}[mode]
+    plan = _stage(folder, "plan" if mode == "general" else "plan_" + mode, [
+        {"role": "system", "content": plan_system},
         {"role": "user", "content": user + feedback},
     ], max_tokens, token)["content"]
-    result = _stage(folder, "input", [
-        {"role": "system", "content": INPUT_SYSTEM},
+    result = _stage(folder, "input" if mode == "general" else "input_" + mode, [
+        {"role": "system", "content": input_system},
         {"role": "user", "content": user + feedback + "\n\nYour plan\n" + plan},
     ], max_tokens, token)
     data = _parse_input(result["content"]) if result.get("finish_reason") != "length" else ""
     status = "ready" if _valid_input(data) else "invalid_or_missing_input"
     if status == "ready":
         (folder / "input.txt").write_text(data, encoding="utf-8")
-    write_json(folder / "candidate.json", {"status": status, "bytes": len(data.encode()),
+    write_json(folder / "candidate.json", {"status": status, "mode": mode, "bytes": len(data.encode()),
                                             "sha256": sha256(data.encode()).hexdigest() if data else None})
     return status
 
@@ -244,6 +264,7 @@ def _record_batch(folder, batch, receipt, verdict, progress):
         candidate = read(candidate_dir / "candidate.json")
         progress["results"][pid] = {
             "status": _status(verdict.get("results", {}).get(pid)),
+            "attack_mode": candidate.get("mode", "general"),
             "input_preview": (candidate_dir / "input.txt").read_text()[:200],
             "sha256": candidate["sha256"],
         }
@@ -336,8 +357,9 @@ def run(archive, root, *, ids=None, rounds=16, max_tokens=4096, workers=1, targe
                 candidate_dir = folder / pid
                 prior = next((row["results"][pid] for row in reversed(history)
                               if pid in row["results"]), None)
+                mode = ("general", "time", "memory")[(index - 1) % 3]
                 future = executor.submit(_candidate, pid, items[pid], candidate_dir,
-                                         max_tokens, token, prior)
+                                         max_tokens, token, prior, mode)
                 try:
                     produced = future.result(timeout=max(0, deadline - time.monotonic()))
                 except FutureTimeout:
@@ -351,7 +373,8 @@ def run(archive, root, *, ids=None, rounds=16, max_tokens=4096, workers=1, targe
                 else:
                     candidate = read(candidate_dir / "candidate.json")
                     progress["results"][pid] = {
-                        "status": produced, "input_preview": "", "sha256": candidate["sha256"],
+                        "status": produced, "attack_mode": candidate.get("mode", mode),
+                        "input_preview": "", "sha256": candidate["sha256"],
                     }
                     write_json(progress_path, progress)
                     print(f"Раунд {index}, {pid}: {produced}", flush=True)
