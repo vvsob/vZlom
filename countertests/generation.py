@@ -163,10 +163,12 @@ def _decoded_response(content, payload, mode, verbatim_tail):
     return _code_from(tail, payload, mode) if "```" not in tail else ""
 
 
-def _generate_one(directory, payload, key, stop, text_mode, code_mode=None, verbatim_tail=False):
+def _generate_one(directory, payload, key, stop, text_mode, code_mode=None, verbatim_tail=False, check_stop=None):
     structured = "response_format" in payload
     text_file = directory / "request-text.json"
     for attempt in range(4):
+        if check_stop:
+            check_stop()
         if stop.is_set():
             raise RuntimeError("Team API phase stopped")
         request_file = "request.json"
@@ -218,7 +220,7 @@ def _generate_one(directory, payload, key, stop, text_mode, code_mode=None, verb
 
 
 def generate(archive: Path, run_dir: Path, ids: list[str], max_tokens: int = DEFAULT_MAX_TOKENS, workers: int = 4,
-             retries=None, completion_cache=None, items=None, verbatim_tail=False):
+             retries=None, completion_cache=None, items=None, verbatim_tail=False, check_stop=None):
     """Request one independently written generator per submission."""
     if max_tokens < 1 or workers < 1:
         raise ValueError("Token and worker limits must be positive")
@@ -228,6 +230,8 @@ def generate(archive: Path, run_dir: Path, ids: list[str], max_tokens: int = DEF
         raise ValueError("Submission IDs must be distinct and present in the archive")
     stop, text_mode = Event(), Event()
     for stage in ("plan", "code"):
+        if check_stop:
+            check_stop()
         pending = []
         for pid in ids:
             directory = run_dir / pid / stage
@@ -238,6 +242,11 @@ def generate(archive: Path, run_dir: Path, ids: list[str], max_tokens: int = DEF
             if stage == "code" and retry and "search_round" in retry:
                 mode = retry.get("mode") or search.mode_at(retry["search_round"])
             payload = _payload(*items[pid], max_tokens, plan, retry)
+            if retry and "platform_status" in retry:
+                payload["messages"][-1]["content"] += (
+                    "\n\nContest platform verdict on your previous input for this submission "
+                    "(AC = countertest confirmed, WA = countertest unsuccessful): " + retry["platform_status"]
+                )
             if stage == "plan" and retry and "latest_execution" in retry:
                 payload["messages"][-1]["content"] += (
                     "\n\nMost recent execution for this submission\n" + json.dumps(retry["latest_execution"])
@@ -395,10 +404,7 @@ def generate(archive: Path, run_dir: Path, ids: list[str], max_tokens: int = DEF
 
             def send(pair):
                 directory, request, mode = pair
-                if verbatim_tail:
-                    _generate_one(directory, request, key, stop, text_mode, mode, verbatim_tail=True)
-                else:
-                    _generate_one(directory, request, key, stop, text_mode, mode)
+                _generate_one(directory, request, key, stop, text_mode, mode, verbatim_tail, check_stop)
 
             send(pending[0])
             with ThreadPoolExecutor(max_workers=workers) as pool:

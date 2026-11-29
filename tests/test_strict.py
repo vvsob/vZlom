@@ -87,22 +87,17 @@ class StrictTests(unittest.TestCase):
                 with patch.object(sys, "argv", ["countertests", "run", "--archive", str(archive),
                                                 "--run-dir", str(root), *args]):
                     self.assertEqual(main(), 0)
-            def evaluate(archive, out, protocol, **kwargs):
-                common.write_json(out / "metrics.json", {"own": [], "pooled": []})
-            with patch.object(rounds, "evaluate", side_effect=evaluate) as run:
+            with patch("countertests.combined.run_branch") as evaluate:
                 cli()
-                proto = common.read(root / "protocol.json")
-                self.assertEqual(proto["policy"], "portfolio")
-                self.assertTrue(proto["strict_own"])
-                self.assertEqual(run.call_args.kwargs["max_rounds"], 16)
-                # Simulate an actual pre-change controller run.
-                del proto["strict_own"]
-                del proto["policy"]
-                proto.pop("portfolio_lanes", None)
-                proto["max_tokens"] = 321
-                common.write_json(root / "protocol.json", proto)
-                common.write_json(root / "policy.json", {"rounds": 4, "target_own": 1})
+                self.assertEqual(common.read(root / "protocol.json")["policy"], "combined")
+                self.assertEqual(evaluate.call_count, 2)
+                for call in evaluate.call_args_list:
+                    self.assertEqual(call.args[2]["judge"], "platform")
+                    self.assertEqual(call.args[4], 10)
+
+            # A previous online run keeps its platform judge when resumed without a policy.
+            root = Path(tmp) / "online"
+            common.write_json(root / "protocol.json", {"version": 3, "max_tokens": 321})
+            with patch("countertests.online.run", return_value={"own": [], "total": 1}) as online:
                 cli()
-                self.assertEqual(common.read(root / "protocol.json"), proto)
-                self.assertEqual(run.call_args.kwargs["max_rounds"], 4)
-                self.assertEqual(run.call_args.kwargs["target"], 1)
+                self.assertEqual(online.call_args.kwargs["max_tokens"], 321)

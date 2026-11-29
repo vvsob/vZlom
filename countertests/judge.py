@@ -48,7 +48,8 @@ def error_detail(exc):
     return str(exc)[:650]
 
 
-def load_task(archive, number, origins, cache, *, own_only=False):
+def prepare_task(archive, number, origins, cache, *, own_only=False):
+    """Compile the programs and select the checker used by generator oracles."""
     if number not in range(1, 11):
         raise checks.UnsupportedCheck(f"no checker for task {number}")
     entries = {}
@@ -76,6 +77,20 @@ def load_task(archive, number, origins, cache, *, own_only=False):
     task = Task(number, float(limits[1].replace(",", ".")), int(limits[2]), prepare(reference_id), {})
     if problems1_checks.TITLES.get(number) in statement.splitlines():
         task.checker = problems1_checks
+    for pid in entries:
+        if pid == reference_id or (own_only and pid not in origins):
+            continue
+        try:
+            task.submissions[pid] = prepare(pid)
+        except sandbox.SandboxError as exc:
+            task.submissions[pid] = {"status": "submission_" + exc.kind, "detail": error_detail(exc)}
+    return task
+
+
+
+def load_task(archive, number, origins, cache, *, own_only=False):
+    task = prepare_task(archive, number, origins, cache, own_only=own_only)
+    statement = archive.read(f"{number}/statement.md").decode().replace("\r\n", "\n")
     samples = SAMPLE.findall(statement)
     if not samples:
         raise checks.UnsupportedCheck("no recognized statement samples")
@@ -85,13 +100,6 @@ def load_task(archive, number, origins, cache, *, own_only=False):
         actual = task.run(task.reference, data)
         if task.checker.normalize(number, ctx, actual) != task.checker.normalize(number, ctx, answer):
             raise ValueError(f"reference does not pass a published sample of task {number}")
-    for pid in entries:
-        if pid == reference_id or (own_only and pid not in origins):
-            continue
-        try:
-            task.submissions[pid] = prepare(pid)
-        except sandbox.SandboxError as exc:
-            task.submissions[pid] = {"status": "submission_" + exc.kind, "detail": error_detail(exc)}
     return task
 
 

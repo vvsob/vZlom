@@ -39,7 +39,7 @@ class OnlineTests(unittest.TestCase):
             archive = root / "problems.zip"
             archive.write_bytes(b"archive")
             args = cli.parser().parse_args([
-                "run", "--archive", str(archive), "--run-dir", str(root / "run"),
+                "run", "--policy", "online", "--archive", str(archive), "--run-dir", str(root / "run"),
             ])
             with patch.object(cli.online, "run", side_effect=[
                 RuntimeError("Platform connection failed: TimeoutError"),
