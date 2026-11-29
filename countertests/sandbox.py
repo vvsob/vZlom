@@ -29,7 +29,7 @@ class Program:
     mode: str
 
 
-def _invoke(mode, command, data, cwd, seconds, memory_mb, file_limit, contest_limits=False):
+def _invoke(mode, command, data, cwd, seconds, memory_mb, file_limit, contest_limits=False, *, wall_seconds=None):
     if not math.isfinite(seconds) or seconds <= 0 or memory_mb <= 0:
         raise ValueError("positive finite resource limits required")
     # The compiler starts subprocesses; the service accounts for and reaps its entire tree.
@@ -39,7 +39,8 @@ def _invoke(mode, command, data, cwd, seconds, memory_mb, file_limit, contest_li
         input_file, output_file, error_file = (streams / name for name in ("stdin", "stdout", "stderr"))
         input_file.write_bytes(data)
         # Capture systemd's unit result separately from the program's untrusted output.
-        wall_seconds = max(5, seconds * 3 + 1) if contest_limits else seconds
+        if wall_seconds is None:
+            wall_seconds = max(5, seconds * 3 + 1) if contest_limits else seconds
         helper_mode = "contest-" + mode if contest_limits else mode
         arguments = [
             "/usr/bin/systemd-run", "--user", "--wait", "--collect",
@@ -71,7 +72,8 @@ def _invoke(mode, command, data, cwd, seconds, memory_mb, file_limit, contest_li
         if not diagnostics.startswith(_READY) or (result.returncode == 125 and b"dev-sandbox-setup:" in diagnostics):
             raise SandboxError("isolation", diagnostics.decode(errors="replace").strip()[:1000] or manager_report[:1000])
         output_size = output_file.stat().st_size
-        if (output_size > _OUTPUT or (mode != "compile" and error_file.stat().st_size > file_limit)
+        output_limit = _OUTPUT if mode == "compile" else file_limit
+        if (output_size > output_limit or (mode != "compile" and error_file.stat().st_size > file_limit)
                 or "code=killed/status=XFSZ" in manager_report):
             raise SandboxError("output", "output exceeded byte limit")
         if result.returncode:
@@ -132,7 +134,7 @@ def prepare(source: str, language: str, folder: Path) -> Program:
 
 
 def run(program: Program, stdin: str, seconds: float, memory_mb: int, *, contest_limits=False,
-        python_site=False) -> str:
+        python_site=False, output_limit=_OUTPUT, wall_seconds=None) -> str:
     with tempfile.TemporaryDirectory(prefix="dev-run-") as directory:
         if program.mode == "python":
             flags = ["-I", "-B"]
@@ -141,5 +143,5 @@ def run(program: Program, stdin: str, seconds: float, memory_mb: int, *, contest
             command = [_PYTHON, *flags, program.path]
         else:
             command = [program.path]
-        return _invoke(program.mode, command, stdin.encode("utf-8"), Path(directory), seconds, memory_mb, _OUTPUT,
-                       contest_limits)
+        return _invoke(program.mode, command, stdin.encode("utf-8"), Path(directory), seconds, memory_mb, output_limit,
+                       contest_limits, wall_seconds=wall_seconds)

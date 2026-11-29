@@ -270,6 +270,15 @@ def _sandbox_profile(source_path):
 
 
 def _execute_generator(source_path):
+    if sys.platform.startswith("linux"):
+        from . import sandbox
+
+        program = sandbox.Program(source_path.resolve(), "python")
+        try:
+            return sandbox.run(program, "", 10, 512, output_limit=MAX_UPLOAD,
+                               wall_seconds=GENERATOR_SECONDS), ""
+        except sandbox.SandboxError as exc:
+            return "", str(exc)
     launcher = shutil.which("sandbox-exec")
     if not launcher:
         return "", "sandbox-exec is required to run a model-generated generator"

@@ -17,7 +17,7 @@ def main():
     )
     for kind, limit in limits:
         _, hard_limit = resource.getrlimit(kind)
-        cap = min(limit, hard_limit)
+        cap = limit if hard_limit == resource.RLIM_INFINITY else min(limit, hard_limit)
         try:
             resource.setrlimit(kind, (cap, cap))
         except ValueError:
