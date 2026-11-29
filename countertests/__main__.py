@@ -26,7 +26,8 @@ def parser():
     run.add_argument("--ids", nargs="+", help="submission IDs; by default all archive submissions")
     run.add_argument("--policy", choices=["combined", "resource12"],
                      help="по умолчанию combined: resource12 и coverage16 с math-portfolio параллельно")
-    run.add_argument("--rounds", type=positive, help="в combined предел каждой политики, по умолчанию 8")
+    run.add_argument("--rounds", type=positive,
+                     help=f"в combined предел каждой политики, по умолчанию {combined.ROUND_LIMIT}")
     run.add_argument("--max-tokens", type=positive, help="по умолчанию 4096")
     run.add_argument("--workers", type=positive, default=1, help=argparse.SUPPRESS)
     run.add_argument("--target-own", type=positive)

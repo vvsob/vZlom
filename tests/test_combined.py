@@ -121,6 +121,7 @@ class CombinedTests(unittest.TestCase):
              patch.object(generation, "_credential", return_value="test"), \
              patch.object(generation, "_post", side_effect=model):
             cli.execute(self.args)
+            self.args.rounds = None
             cli.execute(self.args)
         self.assertEqual(common.read(self.root / "metrics.json")["own"], [])
         self.assertEqual(len(uploads), 1)
@@ -180,19 +181,19 @@ class CombinedTests(unittest.TestCase):
         self.assertEqual(common.read(self.root / "metrics.json")["own"], ["2-1"])
         self.assertEqual(common.read(self.root / "first-confirmed/2-1.json")["submission_id"], "shared")
 
-    def test_unresolved_gets_eight_rounds_in_each_policy(self):
+    def test_unresolved_gets_twelve_rounds_in_each_policy(self):
         # An undecodable generator records a miss without executing model code.
         def model(request, key):
             return {"choices": [{"message": {"content": "plain text"}}]}
         with patch.object(generation, "_credential", return_value="test"), \
              patch.object(generation, "_post", side_effect=model) as api:
             cli.execute(self.args)
-            self.assertEqual(api.call_count, 32)
+            self.assertEqual(api.call_count, 48)
             cli.execute(self.args)
-            self.assertEqual(api.call_count, 32)
+            self.assertEqual(api.call_count, 48)
         for policy in ("resource12", "coverage16"):
             branch = self.root / policy / "2-1"
-            self.assertEqual(len(common.read(branch / "rounds.json")), 8)
+            self.assertEqual(len(common.read(branch / "rounds.json")), 12)
         coverage = self.root / "coverage16/2-1"
         self.assertTrue(common.read(coverage / "protocol.json")["normal_outputs_only"])
         ctx = common.read(coverage / "rounds/07/generation-context.json")["2-1"]

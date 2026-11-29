@@ -94,7 +94,7 @@ class StrictTests(unittest.TestCase):
                 self.assertEqual(evaluate.call_count, 2)
                 for call in evaluate.call_args_list:
                     self.assertEqual(call.args[2]["judge"], "platform")
-                    self.assertEqual(call.args[4], 8)
+                    self.assertEqual(call.args[4], 12)
 
             root = Path(tmp) / "legacy"
             protocol = {"version": 3, "max_tokens": 321}

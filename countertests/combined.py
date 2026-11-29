@@ -14,7 +14,7 @@ from .oracle_sandbox import OracleError, run_with_oracles
 from .oracles import ProgramPair
 
 POLICIES = ("resource12", "coverage16")
-ROUND_LIMIT = 8
+ROUND_LIMIT = 12
 
 
 class SearchStopped(Exception):
@@ -115,13 +115,7 @@ def run_branch(archive, branch, protocol, items, limit, check_stop):
 
 
 def run(archive, root, *, ids, rounds_per_policy, max_tokens, workers, target, policies=POLICIES):
-    protocol_path = root / "protocol.json"
     maximum = ROUND_LIMIT if policies == POLICIES else 12
-    saved_limit = common.read(protocol_path).get("rounds_per_policy") if protocol_path.is_file() else None
-    if policies == POLICIES and saved_limit == rounds_per_policy and rounds_per_policy in (9, 10):
-        # Keep the saved protocol intact while limiting any further execution.
-        maximum = 10
-    active_rounds = min(rounds_per_policy, ROUND_LIMIT) if policies == POLICIES else rounds_per_policy
     if not 1 <= rounds_per_policy <= maximum or workers < 1 or max_tokens < 1:
         raise ValueError(f"Ожидается 1–{maximum} раундов на политику и положительные workers и max-tokens")
     items = common.load_inputs(archive)
@@ -224,7 +218,7 @@ def run(archive, root, *, ids, rounds_per_policy, max_tokens, workers, target, p
             protocol.update(math_portfolio=True, batch_inputs_from_round=2, stdin_plan=True,
                             latest_attempt_feedback=True, normal_outputs_only=True)
         common.freeze(branch / "protocol.json", protocol)
-        return run_branch(archive, branch, protocol, items, active_rounds, check_stop)
+        return run_branch(archive, branch, protocol, items, rounds_per_policy, check_stop)
 
     save_metrics()
     branches = {(pid, policy): branch_for(pid, policy) for pid in ids if pid not in winners
@@ -232,7 +226,7 @@ def run(archive, root, *, ids, rounds_per_policy, max_tokens, workers, target, p
     try:
         with ThreadPoolExecutor(max_workers=max(1, len(branches))) as pool:
             try:
-                for _ in range(active_rounds):
+                for _ in range(rounds_per_policy):
                     if len(winners) >= target:
                         break
                     pending = {pool.submit(next, branch, None): pid for (pid, _), branch in branches.items()
