@@ -156,6 +156,9 @@ class OnlineTests(unittest.TestCase):
                               online.MEMORY_PLAN_SYSTEM, online.RUNTIME_PLAN_SYSTEM):
                     plans.append(system)
                     return {"content": "Stress the program", "finish_reason": "stop"}
+                if system in (online.TIME_INPUT_SYSTEM, online.MEMORY_INPUT_SYSTEM):
+                    return {"content": json.dumps({"input": "1\n" + "2 " * 600}),
+                            "finish_reason": "stop"}
                 return {"content": '{"input":"1\\n"}', "finish_reason": "stop"}
 
             def platform(path, token, *, body=None, headers=None, retries=3):
@@ -252,16 +255,18 @@ class OnlineTests(unittest.TestCase):
             responses = [
                 {"content": "Use an increasing array", "finish_reason": "stop"},
                 {"content": '{"input":"1\\n200000\\n1 2 3', "finish_reason": "length"},
-                {"content": '{"chunks":[{"text":"1\\n5\\n"},'
-                            '{"range":{"start":1,"step":1,"count":5,'
+                {"content": '{"input":"1\\n300\\n"}', "finish_reason": "stop"},
+                {"content": '{"chunks":[{"text":"1\\n300\\n"},'
+                            '{"range":{"start":1,"step":1,"count":300,'
                             '"separator":" ","suffix":"\\n"}}]}', "finish_reason": "stop"},
             ]
             with patch.object(online, "_model", side_effect=responses) as model:
                 status = online._candidate("5-1", ("Five numbers", "print(0)"), folder,
                                            4096, "test-token", None, "time")
             self.assertEqual(status, "ready")
-            self.assertEqual((folder / "input.txt").read_text(), "1\n5\n1 2 3 4 5\n")
-            self.assertEqual(model.call_count, 3)
+            self.assertEqual((folder / "input.txt").read_text(),
+                             "1\n300\n" + " ".join(map(str, range(1, 301))) + "\n")
+            self.assertEqual(model.call_count, 4)
 
 
 if __name__ == "__main__":

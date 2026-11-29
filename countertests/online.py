@@ -19,6 +19,7 @@ from .common import digest, freeze, load_inputs, read, write_json
 SERVER = "https://hack-contest.hse-hack-club.ru"
 MODEL = "Qwen/Qwen3-Coder-Next"
 MAX_UPLOAD = 15 * 1024 * 1024
+MIN_STRESS_BYTES = 1024
 COOLDOWN = 30
 BATCH_INTERVAL = 300
 STATUS_NAMES = {"HACKED": "AC", "NOT_HACKED": "WA"}
@@ -230,7 +231,8 @@ def _candidate(pid, item, folder, max_tokens, token, previous, mode="general"):
                     "WA = test did not break it): " + previous["status"])
         if previous.get("input_preview"):
             feedback += "\nPrevious input prefix:\n" + previous["input_preview"]
-        if previous["status"] in ("INVALID_TEST", "invalid_or_missing_input"):
+        if ("INVALID_TEST" in previous["status"]
+                or previous["status"] == "invalid_or_missing_input"):
             feedback += "\nFirst correct the input format and all constraints."
         feedback += "\nChoose a meaningfully different hypothesis or input."
     plan_system = {"general": PLAN_SYSTEM, "time": TIME_PLAN_SYSTEM,
@@ -243,21 +245,33 @@ def _candidate(pid, item, folder, max_tokens, token, previous, mode="general"):
     ], max_tokens, token)["content"]
     input_stage = "input" if mode == "general" else "input_" + mode
     input_user = user + feedback + "\n\nYour plan\n" + plan
-    result = _stage(folder, input_stage, [
-        {"role": "system", "content": input_system},
-        {"role": "user", "content": input_user},
-    ], max_tokens, token)
-    data = _parse_input(result["content"]) if result.get("finish_reason") != "length" else ""
-    if not _valid_input(data):
-        retry_reason = ("Your previous answer was truncated. " if result.get("finish_reason") == "length"
-                        else "Your previous answer was not a complete valid JSON input. ")
-        retry = _stage(folder, input_stage + "_retry", [
-            {"role": "system", "content": input_system + " " + retry_reason +
-             "Return one complete JSON object. Use repeat or range chunks for long inputs."},
+    data = ""
+    reason = ""
+    for attempt in range(3):
+        stage_name = input_stage if attempt == 0 else input_stage + ("_retry" if attempt == 1 else "_retry2")
+        system = input_system
+        if attempt:
+            system += (" Your previous answer failed: " + reason +
+                       " Return one complete JSON object. If the input declares N values, "
+                       "include all N values. Use repeat or range chunks instead of listing "
+                       "numbers literally; never return only a header.")
+        result = _stage(folder, stage_name, [
+            {"role": "system", "content": system},
             {"role": "user", "content": input_user},
         ], max_tokens, token)
-        data = _parse_input(retry["content"]) if retry.get("finish_reason") != "length" else ""
-    status = "ready" if _valid_input(data) else "invalid_or_missing_input"
+        data = _parse_input(result["content"]) if result.get("finish_reason") != "length" else ""
+        if _valid_input(data) and (mode not in ("time", "memory")
+                                   or len(data.encode()) >= MIN_STRESS_BYTES):
+            break
+        if result.get("finish_reason") == "length":
+            reason = "truncated by the model token limit"
+        elif _valid_input(data):
+            reason = f"only {len(data.encode())} bytes, too small for a resource stress test"
+        else:
+            reason = "invalid, empty, or oversized JSON input"
+    status = ("ready" if _valid_input(data) and (mode not in ("time", "memory")
+                                               or len(data.encode()) >= MIN_STRESS_BYTES)
+              else "invalid_or_missing_input")
     if status == "ready":
         (folder / "input.txt").write_text(data, encoding="utf-8")
     write_json(folder / "candidate.json", {"status": status, "mode": mode, "bytes": len(data.encode()),
