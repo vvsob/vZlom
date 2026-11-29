@@ -36,9 +36,9 @@ CODE_FORMAT = {"type": "json_schema", "json_schema": {
     }, "required": ["python_lines"], "additionalProperties": False},
 }}
 GENERATOR_PLAN_SUFFIX = (
-    " Plan a Python 3 program that prints the complete input when run once with no stdin. "
-    "The program must construct large cases algorithmically. It has no reference or "
-    "submission oracle; the contest platform will evaluate its output."
+    " Plan a Python 3 program that prints one complete input when run once with no stdin. "
+    "The program constructs values algorithmically. It has no reference or submission oracle; "
+    "only the contest platform evaluates its output. Keep the plan under 180 words."
 )
 PLAN_SYSTEM = (
     "Find a legal input that makes this submitted program fail the stated problem. "
@@ -52,13 +52,19 @@ PLAN_SYSTEM = (
     "You cannot run either program or ask a local judge."
 )
 TIME_PLAN_SYSTEM = (
-    "This attempt targets TL: exceeding the stated CPU time limit. Do not pursue "
-    "wrong-answer or crash hypotheses. Read the exact time limit and input bounds. "
-    "Analyze the submitted program's worst-case runtime, including repeated work and "
-    "language overhead. Construct a legal input that maximizes its expensive path. "
-    "Estimate the operation count and explain why this particular pattern may exceed "
-    "the limit. If TL seems unlikely, still give the strongest legal time stress case. "
-    "You cannot run the program or use a local judge."
+    "Design a LEGAL input that stresses the submitted program's RUNNING TIME. "
+    "Do not solve the problem, seek a wrong answer, or rewrite the submitted algorithm. "
+    "A previous test marked WA means that test did NOT break the submission; it is NOT "
+    "a wrong-answer verdict for the submission. Ignore correctness hypotheses in this round. "
+    "Read the CPU limit and every bound on the number of test cases, per-case size, total size, "
+    "and values. Inspect the actual source, not the intended algorithm. Return at most 180 words "
+    "in five labeled lines: HOT_PATH (exact loops/functions and repeated work); BLOCKERS "
+    "(early exits/pruning and why your values avoid them); INPUT (legal sizes, ordering and "
+    "values, with all counts consistent); COST (a numerical lower-bound work estimate at that "
+    "size versus the CPU limit); GENERATOR (short Python construction, not literal data). "
+    "Use the largest useful legal scale. If the cost is not plausibly too high, state "
+    "NO_CREDIBLE_TL and still choose the strongest different legal stress family. "
+    "Do not run the submitted program or a local judge."
 )
 MEMORY_PLAN_SYSTEM = (
     "This attempt targets ML: exceeding the stated memory limit. Do not pursue "
@@ -87,11 +93,16 @@ CODE_SYSTEM = (
     "or joins; never list thousands of values in your response. Match every declared count "
     "and global bound, and keep stdout under 15 MiB. Write NEW Python code, not the submitted "
     "C++/Python program. Never copy #include, using namespace, C++ braces, or solve the task. "
-    "Example format: {\"python_lines\":[\"n = 5\",\"print(1)\",\"print(n)\",\"print(*range(n))\"]}. "
+    "Do not call input() or read sys.stdin. Derive printed counts from the values generated. "
     "The generator has no reference or "
     "submission oracle and must not access the network or files. Do not print explanations."
 )
-TIME_CODE_SYSTEM = CODE_SYSTEM + " Implement the time-limit stress plan at its intended legal scale."
+TIME_CODE_SYSTEM = (
+    CODE_SYSTEM + " Implement the time-limit stress plan at its intended legal scale. "
+    "Generate the complete workload that reaches the identified hot path and avoids its "
+    "early exits; a tiny example is not a time stress test. Print only the input, with every "
+    "header, array length and total count matching the generated data. Do not print an answer."
+)
 MEMORY_CODE_SYSTEM = CODE_SYSTEM + " Implement the memory-limit stress plan at its intended legal scale."
 RUNTIME_CODE_SYSTEM = CODE_SYSTEM + " Implement the statically identified runtime failure path."
 
@@ -207,6 +218,12 @@ def _parse_generator(content):
             tree = ast.parse(source)
         except (SyntaxError, ValueError, RecursionError):
             continue
+        if any((isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+                and node.func.id == "input") or
+               (isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name)
+                and node.value.id == "sys" and node.attr == "stdin")
+               for node in ast.walk(tree)):
+            continue
         if tree.body and any(not isinstance(node, ast.Expr) or isinstance(node.value, ast.Call)
                              for node in tree.body):
             return source.rstrip("\r\n") + "\n"
@@ -285,25 +302,28 @@ def _candidate(pid, item, folder, max_tokens, token, previous, mode="general"):
     user = "Problem statement\n" + statement + "\n\nSubmitted program\n" + source
     feedback = ""
     if previous:
-        feedback = ("\n\nPrevious countertest verdict (AC = test broke this program; "
-                    "WA = test did not break it): " + previous["status"])
-        if previous.get("input_preview"):
+        feedback = ("\n\nPrevious candidate tests did not demonstrate a failure of this "
+                    "submitted program. This says nothing about whether its output was correct. "
+                    "Choose a different workload or failure path.")
+        if previous.get("input_preview") and mode == "general":
             feedback += "\nPrevious input prefix:\n" + previous["input_preview"]
         if previous.get("detail"):
             feedback += "\nPrevious generator issue: " + previous["detail"][:300]
         if ("INVALID_TEST" in previous["status"]
                 or previous["status"] == "invalid_or_missing_input"):
-            feedback += "\nFirst correct the input format and all constraints."
-        feedback += "\nChoose a meaningfully different hypothesis or input."
+            feedback += ("\nSome earlier inputs violated the statement's format or bounds. "
+                         "Derive every printed count from the generated data and check all constraints.")
     plan_system = {"general": PLAN_SYSTEM, "time": TIME_PLAN_SYSTEM,
                    "memory": MEMORY_PLAN_SYSTEM, "runtime": RUNTIME_PLAN_SYSTEM}[mode]
     code_system = {"general": CODE_SYSTEM, "time": TIME_CODE_SYSTEM,
                    "memory": MEMORY_CODE_SYSTEM, "runtime": RUNTIME_CODE_SYSTEM}[mode]
-    plan = _stage(folder, "plan" if mode == "general" else "plan_" + mode, [
+    plan_stage = "plan_time_v2" if mode == "time" else ("plan" if mode == "general" else "plan_" + mode)
+    plan = _stage(folder, plan_stage, [
         {"role": "system", "content": plan_system + GENERATOR_PLAN_SUFFIX},
         {"role": "user", "content": user + feedback},
-    ], max_tokens, token)["content"]
-    code_stage = "code_v2" if mode == "general" else "code_v2_" + mode
+    ], min(max_tokens, 1024) if mode == "time" else max_tokens, token)["content"]
+    code_stage = ("code_v3_time" if mode == "time" else
+                  "code_v2" if mode == "general" else "code_v2_" + mode)
     code_user = user + feedback + "\n\nYour generator plan\n" + plan
     data = ""
     reason = "no valid generator code"

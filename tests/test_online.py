@@ -198,6 +198,10 @@ class OnlineTests(unittest.TestCase):
                                      online.MEMORY_PLAN_SYSTEM, online.RUNTIME_PLAN_SYSTEM])
             self.assertEqual(len(uploads), 4)
             self.assertEqual(online.read(root / "run/rounds.json")[-1]["results"]["1-1"]["status"], "AC")
+            time_plan = online.read(root / "run/rounds/02/1-1/plan_time_v2/request.json")
+            self.assertEqual(time_plan["max_tokens"], 1024)
+            self.assertIn("BLOCKERS", time_plan["messages"][0]["content"])
+            self.assertNotIn("n = 5", online.TIME_CODE_SYSTEM)
 
     def test_platform_status_names_are_translated(self):
         self.assertEqual(online._status("HACKED"), "AC")
@@ -262,6 +266,7 @@ class OnlineTests(unittest.TestCase):
         self.assertFalse(online._valid_input("x\x00y"))
         self.assertEqual(online._parse_generator(GENERATOR_JSON), "print('1')\n")
         self.assertEqual(online._parse_generator('["print(3)"]'), "print(3)\n")
+        self.assertEqual(online._parse_generator('{"python_lines":["n=int(input())","print(n)"]}'), "")
         self.assertEqual(online._parse_generator("```python\nprint(2)\n```"), "print(2)\n")
         self.assertEqual(online._parse_generator("not Python or JSON"), "")
         with TemporaryDirectory() as scratch:
