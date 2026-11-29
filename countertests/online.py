@@ -66,6 +66,32 @@ TIME_PLAN_SYSTEM = (
     "NO_CREDIBLE_TL and still choose the strongest different legal stress family. "
     "Do not run the submitted program or a local judge."
 )
+TIME_ARITHMETIC_SYSTEM = (
+    "Audit ONLY numeric legality of the proposed input. Ignore the proposal's claim "
+    "that its values are legal. Read the statement's bounds. For every arithmetic "
+    "sequence, independently calculate its first and last values using start + "
+    "step*(count-1); compare both endpoints with the allowed value range. Check per-case "
+    "size, total size across cases, test count and serialized-size limit. If there is "
+    "no arithmetic sequence, check the proposed literals and counts. Begin with "
+    "VALID or INVALID, show the actual numeric calculations, and give a legal correction "
+    "for each violation. Do not discuss runtime or solve the problem."
+)
+TIME_REVIEW_SYSTEM = (
+    "Act as a skeptical reviewer of a PROPOSED time-stress input. The proposal may be "
+    "wrong. Inspect the statement and actual submitted source independently. Use the "
+    "separate numeric audit: if it found an invalid value or count, the revised plan MUST "
+    "fix it before discussing speed. Trace the initial "
+    "answer and the first expensive iterations on the proposed pattern, including all "
+    "early exits, pruning and tie rules. If you cannot justify that the hot path survives "
+    "pruning beyond the first iteration, mark that claim uncertain. Derive a realistic lower "
+    "bound on repeated work; do not infer quadratic time from recursion alone. Compare "
+    "the operation estimate with your assumed throughput and CPU limit consistently: "
+    "if the estimate is below that budget, do not claim TL. Correct any invalid or ineffective "
+    "construction. Return only a revised plan of at most 180 words in five labeled lines: "
+    "HOT_PATH, BLOCKERS, INPUT, COST, GENERATOR. If no legal pattern plausibly exceeds "
+    "the CPU limit, say NO_CREDIBLE_TL and give the strongest legal stress input without "
+    "claiming a time failure. Do not solve the problem or output a test file."
+)
 MEMORY_PLAN_SYSTEM = (
     "This attempt targets ML: exceeding the stated memory limit. Do not pursue "
     "wrong-answer or crash hypotheses. Read the exact memory limit and input bounds. "
@@ -101,7 +127,9 @@ TIME_CODE_SYSTEM = (
     CODE_SYSTEM + " Implement the time-limit stress plan at its intended legal scale. "
     "Generate the complete workload that reaches the identified hot path and avoids its "
     "early exits; a tiny example is not a time stress test. Print only the input, with every "
-    "header, array length and total count matching the generated data. Do not print an answer."
+    "header, array length and total count matching the generated data. Before printing, "
+    "assert that every generated value and every count satisfies the statement's bounds; "
+    "for an arithmetic sequence, assert its first and last values. Do not print an answer."
 )
 MEMORY_CODE_SYSTEM = CODE_SYSTEM + " Implement the memory-limit stress plan at its intended legal scale."
 RUNTIME_CODE_SYSTEM = CODE_SYSTEM + " Implement the statically identified runtime failure path."
@@ -322,6 +350,17 @@ def _candidate(pid, item, folder, max_tokens, token, previous, mode="general"):
         {"role": "system", "content": plan_system + GENERATOR_PLAN_SUFFIX},
         {"role": "user", "content": user + feedback},
     ], min(max_tokens, 1024) if mode == "time" else max_tokens, token)["content"]
+    if mode == "time":
+        arithmetic = _stage(folder, "plan_time_arithmetic_v1", [
+            {"role": "system", "content": TIME_ARITHMETIC_SYSTEM},
+            {"role": "user", "content": "Problem statement\n" + statement +
+             "\n\nProposed time-stress plan\n" + plan},
+        ], min(max_tokens, 512), token)["content"]
+        plan = _stage(folder, "plan_time_review_v1", [
+            {"role": "system", "content": TIME_REVIEW_SYSTEM},
+            {"role": "user", "content": user + "\n\nProposed time-stress plan\n" + plan +
+             "\n\nIndependent numeric audit\n" + arithmetic},
+        ], min(max_tokens, 1024), token)["content"]
     code_stage = ("code_v3_time" if mode == "time" else
                   "code_v2" if mode == "general" else "code_v2_" + mode)
     code_user = user + feedback + "\n\nYour generator plan\n" + plan
