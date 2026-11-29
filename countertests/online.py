@@ -80,6 +80,16 @@ RUNTIME_PLAN_SYSTEM = (
     "up to the failing operation. If no crash is plausible, choose the most suspicious "
     "reachable boundary path and explain the uncertainty."
 )
+RESOURCE_PLAN_SYSTEM = (
+    "Find a legal input likely to exceed the submitted program's CPU time or memory limit. "
+    "Derive the tightest input bounds from the statement, identify the expensive path, "
+    "and explain why the proposed input exercises it at the intended scale."
+)
+CORRECTNESS_PLAN_SYSTEM = (
+    "Find a legal input on which the submitted program computes an incorrect answer. "
+    "Derive the intended rule from the statement, trace the submitted rule on the proposed "
+    "input, and show where the answers differ. Prefer inputs that finish within the limits."
+)
 CODE_SYSTEM = (
     "Implement the plan as an executable Python 3 generator. Return only JSON with "
     "python_lines, an array of Python source lines with indentation. The script has no stdin "
@@ -228,6 +238,9 @@ def _sandbox_profile(source_path):
 
 
 def _execute_generator(source_path):
+    if sys.platform.startswith("linux"):
+        from .generator_runner import execute_linux
+        return execute_linux(source_path, MAX_UPLOAD, GENERATOR_SECONDS)
     launcher = shutil.which("sandbox-exec")
     if not launcher:
         return "", "sandbox-exec is required to run a model-generated generator"
@@ -280,7 +293,8 @@ def _execute_generator(source_path):
             return "", "generator output is not UTF-8"
 
 
-def _candidate(pid, item, folder, max_tokens, token, previous, mode="general"):
+def _candidate(pid, item, folder, max_tokens, token, previous, mode="general", *,
+               strategy="", code_attempts=3):
     statement, source = item
     user = "Problem statement\n" + statement + "\n\nSubmitted program\n" + source
     feedback = ""
@@ -291,14 +305,25 @@ def _candidate(pid, item, folder, max_tokens, token, previous, mode="general"):
             feedback += "\nPrevious input prefix:\n" + previous["input_preview"]
         if previous.get("detail"):
             feedback += "\nPrevious generator issue: " + previous["detail"][:300]
+        if previous.get("plan"):
+            feedback += "\nPrevious plan:\n" + previous["plan"][:1500]
+        if previous.get("generator"):
+            feedback += "\nPrevious generator excerpt:\n" + previous["generator"][:2200]
+        if strategy and previous["status"] == "generator_error":
+            feedback += "\nRepair the generator if its hypothesis remains viable."
         if ("INVALID_TEST" in previous["status"]
                 or previous["status"] == "invalid_or_missing_input"):
             feedback += "\nFirst correct the input format and all constraints."
-        feedback += "\nChoose a meaningfully different hypothesis or input."
+        if not strategy or "WA" in previous["status"].split(","):
+            feedback += "\nChoose a meaningfully different hypothesis or input."
     plan_system = {"general": PLAN_SYSTEM, "time": TIME_PLAN_SYSTEM,
-                   "memory": MEMORY_PLAN_SYSTEM, "runtime": RUNTIME_PLAN_SYSTEM}[mode]
+                   "memory": MEMORY_PLAN_SYSTEM, "runtime": RUNTIME_PLAN_SYSTEM,
+                   "resource": RESOURCE_PLAN_SYSTEM, "correctness": CORRECTNESS_PLAN_SYSTEM}[mode]
     code_system = {"general": CODE_SYSTEM, "time": TIME_CODE_SYSTEM,
-                   "memory": MEMORY_CODE_SYSTEM, "runtime": RUNTIME_CODE_SYSTEM}[mode]
+                   "memory": MEMORY_CODE_SYSTEM, "runtime": RUNTIME_CODE_SYSTEM,
+                   "resource": CODE_SYSTEM, "correctness": CODE_SYSTEM}[mode]
+    if strategy:
+        plan_system += " " + strategy
     plan = _stage(folder, "plan" if mode == "general" else "plan_" + mode, [
         {"role": "system", "content": plan_system + GENERATOR_PLAN_SUFFIX},
         {"role": "user", "content": user + feedback},
@@ -307,7 +332,7 @@ def _candidate(pid, item, folder, max_tokens, token, previous, mode="general"):
     code_user = user + feedback + "\n\nYour generator plan\n" + plan
     data = ""
     reason = "no valid generator code"
-    for attempt in range(3):
+    for attempt in range(code_attempts):
         stage_name = code_stage if attempt == 0 else code_stage + ("_retry" if attempt == 1 else "_retry2")
         system = code_system + (" Previous generator failed: " + reason + ". Fix it." if attempt else "")
         result = _stage(folder, stage_name, [

@@ -1,139 +1,79 @@
-"""The default CLI races the two local policies on each selected submission."""
+"""Exercise the default combined mode using a simulated contest API."""
+
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from threading import Barrier, Event
+from threading import Barrier
 import unittest
-from zipfile import ZipFile
 from unittest.mock import patch
+from zipfile import ZipFile
 
-from countertests import __main__ as cli, common, generation, online
-from test_strict import make_archive
+from countertests import __main__ as cli, combined, common, online
 
 
 class CombinedTests(unittest.TestCase):
     def setUp(self):
-        temp = TemporaryDirectory()
-        self.addCleanup(temp.cleanup)
-        self.root = Path(temp.name) / "run"
-        self.archive = Path(temp.name) / "problems.zip"
-        make_archive(self.archive)
-        self.args = cli.parser().parse_args(["run", "--archive", str(self.archive),
-                                             "--run-dir", str(self.root)])
+        scratch = TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.root = Path(scratch.name)
+        self.archive = self.root / "problems.zip"
+        self.run_dir = self.root / "run"
+        with ZipFile(self.archive, "w") as archive:
+            archive.writestr("1/statement.md", "Print one number.")
+            archive.writestr("1/1-1.py", "print(0)")
+        self.args = cli.parser().parse_args([
+            "run", "--archive", str(self.archive), "--run-dir", str(self.run_dir),
+        ])
 
-    def test_resource_stops_coverage_and_survives_resume(self):
-        self.exercise_race("resource12")
+    def test_default_races_both_branches_and_stops_at_server_confirmation(self):
+        barrier = Barrier(2, timeout=5)
 
-    def test_coverage_stops_resource_and_survives_resume(self):
-        self.exercise_race("coverage16")
+        def model(messages, tokens, key, response_format=None):
+            if response_format is None:
+                barrier.wait()
+                return {"content": "My exact plan"}
+            self.assertIn("Your generator plan\nMy exact plan", messages[-1]["content"])
+            return {"content": "print(1)"}
 
-    def exercise_race(self, expected_policy):
-        both_planning = Barrier(2, timeout=15)
-        release_plan = Event()
-        calls = []
-
-        def model(request, key):
-            system, user = [message["content"] for message in request["messages"]]
-            resource = "size_bounds()" in user
-            calls.append((resource, system))
-            if "Your own plan" in user:
-                self.assertEqual(resource, expected_policy == "resource12")
-                if resource:
-                    content = "def size_bounds(): return (1, 1)\ndef make_case(n): return '6\\n9\\n'"
-                else:
-                    content = ("def make_cases():\n"
-                               "    data = '6\\n9\\n'\n"
-                               "    assert run_submission(data).strip() == '6'\n"
-                               "    assert run_reference(data).strip() == '3'\n"
-                               "    assert not agrees(data)\n"
-                               "    yield data")
-            else:
-                both_planning.wait()
-                if resource != (expected_policy == "resource12"):
-                    self.assertTrue(release_plan.wait(30))
-                content = "An independent synthetic plan"
-            return {"choices": [{"message": {"content": content}}]}
-
-        winner = self.root / "first-confirmed/2-1.json"
-        # Signal the test after the winner receipt has actually reached disk.
-        write = common.write_json
-        def observe(path, data):
-            write(path, data)
-            if path == winner:
-                release_plan.set()
-
-        uploads = []
-        def platform(path, token, *, body=None, headers=None, **kwargs):
-            if path == "/api/v1/submissions":
-                from io import BytesIO
-                with ZipFile(BytesIO(body)) as archive:
-                    uploads.append((archive.namelist(), archive.read("2-1.in")))
-                return {"submission_id": "sid"}
-            self.assertEqual(path, "/api/v1/submissions/sid")
-            return {"state": "DONE", "results": {"2-1": "HACKED"}}
-
-        with patch("countertests.judge.compare", side_effect=AssertionError("unexpected local judging")), \
-             patch("countertests.judge.score", side_effect=AssertionError("unexpected local judging")), \
-             patch.object(online, "credential", return_value="test"), patch.object(online, "request_json", side_effect=platform), \
-             patch.object(common, "write_json", side_effect=observe), \
-             patch.object(generation, "_credential", return_value="test"), \
-             patch.object(generation, "_post", side_effect=model):
-            cli.execute(self.args)
-            receipt = common.read(winner)
-            cli.execute(self.args)
-        self.assertEqual(uploads, [(["2-1.in"], b"6\n9\n")])
-        self.assertEqual(receipt["submission_id"], "sid")
-        self.assertEqual(len(calls), 3)
-        self.assertEqual(common.read(winner), receipt)
-        self.assertEqual((receipt["policy"], receipt["round"]), (expected_policy, 1))
-        self.assertEqual(common.read(self.root / "metrics.json")["own"], ["2-1"])
-        self.assertEqual((self.root / "confirmed/2-1.in").read_bytes(), b"6\n9\n")
-
-    def test_server_rejection_overrides_local_wa_and_duplicate_input_uploads_once(self):
-        self.args.rounds = 2
-        uploads = []
-        replies = []
         def platform(path, token, **kwargs):
             if path == "/api/v1/submissions":
-                uploads.append(path)
                 return {"submission_id": "sid"}
-            return {"state": "DONE", "results": {"2-1": "NOT_HACKED"}}
+            self.assertEqual(path, "/api/v1/submissions/sid")
+            return {"state": "DONE", "results": {"1-1": "HACKED"}}
 
-        def model(req, key):
-            user = req["messages"][-1]["content"]
-            replies.append(user)
-            if "Your own plan" in user:
-                answer = ("def make_cases(): yield '6\\n9\\n'\n"
-                          "def size_bounds(): return (1, 1)\n"
-                          "def make_case(*args): return '6\\n9\\n'")
-            else:
-                answer = "Independent plan."
-            return {"choices": [{"message": {"content": answer}}]}
         with patch.object(online, "credential", return_value="test"), \
-             patch.object(online, "request_json", side_effect=platform), \
-             patch.object(generation, "_credential", return_value="test"), \
-             patch.object(generation, "_post", side_effect=model):
+             patch.object(online, "_model", side_effect=model) as qwen, \
+             patch.object(online, "_execute_generator", return_value=("1\n", "")), \
+             patch.object(online, "request_json", side_effect=platform) as api:
             cli.execute(self.args)
             cli.execute(self.args)
-        self.assertEqual(common.read(self.root / "metrics.json")["own"], [])
-        self.assertEqual(len(uploads), 1)
-        self.assertEqual(len(replies), 8)
-        self.assertEqual(sum("Contest platform verdict" in text for text in replies), 4)
+        self.assertEqual(self.args.policy, "combined")
+        self.assertEqual(qwen.call_count, 4)
+        self.assertEqual(api.call_count, 2)
+        metrics = common.read(self.run_dir / "metrics.json")
+        self.assertEqual(metrics["own"], ["1-1"])
+        winner = metrics["first_confirmed"]["1-1"]
+        self.assertEqual(winner["round"], 1)
+        self.assertEqual((self.run_dir / winner["input"]).read_text(), "1\n")
 
-    def test_unresolved_gets_ten_rounds_in_each_policy(self):
-        # An undecodable generator records a miss without executing model code.
-        def model(request, key):
-            return {"choices": [{"message": {"content": "plain text"}}]}
-        with patch.object(generation, "_credential", return_value="test"), \
-             patch.object(generation, "_post", side_effect=model) as api:
+    def test_each_lane_gets_ten_attempts_and_its_server_feedback(self):
+        def model(messages, tokens, key, response_format=None):
+            return {"content": "print(1)" if response_format else "Plan"}
+
+        def platform(path, token, **kwargs):
+            if path == "/api/v1/submissions":
+                return {"submission_id": "sid"}
+            return {"state": "DONE", "results": {"1-1": "NOT_HACKED"}}
+
+        with patch.object(online, "credential", return_value="test"), \
+             patch.object(online, "_model", side_effect=model) as qwen, \
+             patch.object(online, "_execute_generator", return_value=("1\n", "")), \
+             patch.object(online, "request_json", side_effect=platform) as api:
             cli.execute(self.args)
-            self.assertEqual(api.call_count, 40)
             cli.execute(self.args)
-            self.assertEqual(api.call_count, 40)
-        for policy in ("resource12", "coverage16"):
-            branch = self.root / policy / "2-1"
-            self.assertEqual(len(common.read(branch / "rounds.json")), 10)
-        coverage = self.root / "coverage16/2-1"
-        self.assertTrue(common.read(coverage / "protocol.json")["normal_outputs_only"])
-        ctx = common.read(coverage / "rounds/07/generation-context.json")["2-1"]
-        self.assertTrue(ctx["semantic_correction"])
-        self.assertEqual(common.read(self.root / "metrics.json")["own"], [])
+        self.assertEqual(qwen.call_count, 40)
+        self.assertEqual(api.call_count, 2)
+        for policy, mode in combined.MODES.items():
+            item = self.run_dir / policy / "1-1/rounds/10/1-1"
+            user = common.read(item / f"plan_{mode}/request.json")["messages"][-1]["content"]
+            self.assertIn("WA = test did not break it): WA", user)
+            self.assertEqual(common.read(item / "verdict.json")["status"], "WA")

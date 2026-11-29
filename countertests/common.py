@@ -8,18 +8,8 @@ import tempfile
 from zipfile import ZipFile
 
 
-PROTOCOL = "autonomous-plan-code"
-
-
 def read(path: Path):
     return json.loads(path.read_text(encoding="utf-8"))
-
-
-def read_protocol(root: Path):
-    protocol = read(root / "protocol.json")
-    if protocol.get("version") != 2 or protocol.get("strategy") != PROTOCOL:
-        raise ValueError(f"Требуется автономный двухэтапный протокол версии 2: {root}")
-    return protocol
 
 
 def write_json(path: Path, data):

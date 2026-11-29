@@ -1,4 +1,4 @@
-"""Run local search policies or submit countertests through the contest platform."""
+"""Generate and submit countertests through the contest platform."""
 
 import argparse
 import fcntl
@@ -25,9 +25,9 @@ def parser():
     run.add_argument("--archive", required=True, type=Path)
     run.add_argument("--run-dir", required=True, type=Path)
     run.add_argument("--ids", nargs="+", help="submission IDs; by default all archive submissions")
-    run.add_argument("--policy", choices=["combined", "resource12", "online"],
-                     help="по умолчанию combined: resource12 и coverage16 с math-portfolio параллельно")
-    run.add_argument("--rounds", type=positive, help="в combined предел каждой политики, по умолчанию 10")
+    run.add_argument("--policy", choices=["combined", "online"], default="combined",
+                     help="combined (по умолчанию): resource12 и coverage16 параллельно")
+    run.add_argument("--rounds", type=positive, help="раунды на ветку, по умолчанию 10 (online: 16)")
     run.add_argument("--max-tokens", type=positive, help="по умолчанию 4096")
     run.add_argument("--workers", type=positive, default=1)
     run.add_argument("--target-own", type=positive)
@@ -53,27 +53,15 @@ def execute(args):
         except BlockingIOError:
             raise ValueError("Another process is already using this run directory") from None
         saved = common.read(root / "protocol.json") if (root / "protocol.json").is_file() else {}
-        policy = args.policy or saved.get("policy") or ("online" if saved.get("version") == 3 else "combined")
+        runner = combined.run if args.policy == "combined" else online.run
+        default_rounds = combined.ROUND_LIMIT if args.policy == "combined" else 16
         max_tokens = args.max_tokens or saved.get("max_tokens", 4096)
-        if policy in ("combined", "resource12"):
-            policies = combined.POLICIES if policy == "combined" else ("resource12",)
-            limit = combined.ROUND_LIMIT if policy == "combined" else 12
-            metrics = combined.run(
-                archive, root, ids=args.ids or saved.get("ids"),
-                rounds_per_policy=args.rounds or saved.get("rounds_per_policy", limit),
-                workers=args.workers, max_tokens=max_tokens, target=args.target_own or saved.get("target"),
-                policies=policies,
-            )
-            print(f"Подтверждено платформой: {len(metrics['own'])}/{metrics['total']}.")
-            print(root / "metrics.json")
-            return
-        if policy != "online":
-            raise ValueError(f"Неизвестная политика сохранённого прогона: {policy}")
         while True:
             try:
-                metrics = online.run(archive, root, ids=args.ids, rounds=args.rounds or 16,
-                                     max_tokens=max_tokens, workers=args.workers,
-                                     target=args.target_own)
+                metrics = runner(archive, root, ids=args.ids or saved.get("ids"),
+                                 rounds=args.rounds or saved.get("rounds", default_rounds),
+                                 max_tokens=max_tokens, workers=args.workers,
+                                 target=args.target_own or saved.get("target"))
                 break
             except RuntimeError as exc:
                 if not str(exc).startswith("Platform connection failed:"):
